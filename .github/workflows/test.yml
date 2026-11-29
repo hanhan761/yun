@@ -34,6 +34,8 @@ jobs:
       - name: Test integrated Endnote service without production credentials
         working-directory: components/endnote
         run: |
+          python -m pip install -r requirements.txt
+          python scripts/package_release.py
           python - <<'PY'
           import unittest
           suite = unittest.defaultTestLoader.discover("tests")

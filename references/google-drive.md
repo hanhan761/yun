@@ -7,6 +7,16 @@
 - 零代理回退是程序保证的执行约束；线路能否连通 Google 是必须实测的外部条件。没有线路时只能报告 blocked，不能声称已经实现可用上传。
 - 节点标注 0.01 倍率仍然会扣套餐。不要默认更换当前节点、关闭 TUN，或把“不使用系统 HTTP 代理”当作绕过 TUN 的证明。
 
+## GitHub 方案与前端发现
+
+参考 [gdirect v0.13.2](https://github.com/mizorewww/gdirect/tree/v0.13.2) 的 Google 前端选路思路，本技能独立实现有界发现，不复制其 GPL 源码、不调用第三方中转。普通 DNS 返回的 Google 地址不可达，不等于所有 Google 前端都不可达。
+
+先执行 `drive discover --interface 接口名`：默认最多探测 256 个候选，可用 --limit 调整到 1–512；只探测已知 Google 服务地址族的 443 端口，所有探测仍绑定物理网卡。TCP 接通不算成功，还要在同一地址上按 **www.googleapis.com 与 oauth2.googleapis.com 原始域名**完成 TLS 证书验证和 HTTP 探测。这里不使用 SNI 身份替换或关闭证书检查。
+
+通过验证的端点只保存在用户私有 ~/.config/yun/drive/endpoints.json，最多 24 小时，并绑定当前接口、源地址和 DNS 的摘要。换网络、缓存过期或校验失败时不沿用；上传前仍要重新探测。Google 地址族只是候选范围，不能替代 TLS/接口响应验证。端点可能被封或失效，不能承诺永久可用。
+
+首次浏览器授权是独立阶段，可能仍需用户原有网络。**文件传输不走梯子，不等于连登录网页在内整机绝对零流量。** 用户要求连授权网页也不能扣量时，先验证授权网页的直连方式；没有就停在网络就绪状态，不静默回退。
+
 ## 实际工作方式
 
 上传器启动一个仅监听 127.0.0.1、带随机凭据的临时 CONNECT 网关。所有 rclone HTTPS 请求通过这个网关，网关只接受 Google API、账户与文件域名的 443 端口：
@@ -22,11 +32,12 @@
 
 ## 依赖与首次授权
 
-1. 安装官方 rclone；不要用不明“免流”客户端。当前机器没有时，先交付代码与网络诊断，不虚报依赖就绪。
+1. 安装官方 rclone；不要用不明“免流”客户端。可通过 PATH、--rclone，或用户私有 ~/.config/yun/drive/tools.json 的 rclone_executable 指向已校验的官方二进制；不虚报依赖就绪。
 2. 仅在已验证可达 Google 的网络/授权目标上完成 rclone 的 Google Drive OAuth 授权。默认远端名 gdrive；最小用途使用 drive.file 范围，访问既有文件所需范围另按用户请求选择。
 3. 配置保存在用户私有目录 ~/.config/yun/drive/rclone.conf；也可用 --config 指定另一个仓库外的既有私有配置。授权必须由用户在浏览器中完成，不能索取验证码或让用户把令牌贴到聊天中。
 4. 不读取、提取或复制 Google Drive 桌面版、浏览器或连接器的令牌。没有 API 授权就是缺失条件，不以桌面版已登录代替。
-5. rclone 的交互配置是用户明确启动的交互终端流程，不在隐藏的无人值守命令中假装完成。配置信息不进入 Git 或技能包；端到端传输前仍须使用本技能再次验证线路。
+5. 自带 `drive authorize` 使用用户提供的桌面 OAuth 客户端 JSON、随机 loopback 回调、state 与 PKCE。仅在用户已明确允许首次浏览器登录使用原有代理时传 `--allow-browser-proxy`；这个例外不扩展到令牌交换、刷新或文件传输。令牌交换仍走已验证物理直连；拒绝授权、超时或直连失败即停止。不会读取桌面端或连接器令牌。
+6. JSON 和生成的 rclone.conf 均留在仓库外私有目录，配置只新建不覆盖。rclone client_secret 的 obscure 是编码而非加密，应按凭据保护。Testing 状态可能导致刷新令牌约 7 天失效，需要长期使用时按 Google 官方规则处理发布状态，不能通过代理刷新来掩盖授权失效。配置信息不进入 Git 或技能包；端到端传输前仍须使用本技能再次验证线路。
 
 参考：[rclone Drive](https://rclone.org/drive/)、[Google OAuth 桌面应用入门](https://developers.google.com/workspace/drive/api/quickstart/python)。
 
@@ -37,7 +48,9 @@
 ~~~text
 python scripts/yun.py drive doctor
 python scripts/yun.py drive plan --source /approved/run/artifacts
+python scripts/yun.py drive discover --interface WLAN
 python scripts/yun.py drive probe --interface WLAN
+python scripts/yun.py drive authorize --interface WLAN --client-json /private/desktop-client.json --allow-browser-proxy
 python scripts/yun.py drive upload --interface WLAN --source /approved/run/artifacts --destination project/run-id --rclone /path/to/rclone
 python scripts/yun.py drive list --interface WLAN --folder project --rclone /path/to/rclone
 python scripts/yun.py drive quota --interface WLAN --rclone /path/to/rclone

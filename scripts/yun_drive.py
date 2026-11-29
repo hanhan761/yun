@@ -222,10 +222,13 @@ class Dialer:
         self.route = route.validate()
         self.timeout = timeout
         self.pins = pins or {}
+        self.endpoints = ()
 
     def resolve(self, host):
         if host in self.pins:
             addresses = self.pins[host]
+        elif self.endpoints:
+            addresses = self.endpoints
         else:
             addresses = []
             for qtype in (28, 1):
@@ -433,11 +436,27 @@ def artifact_plan(source):
     return source, sorted(accepted), sorted(excluded)
 
 
+def rclone_binary(explicit=None):
+    candidate = explicit or shutil.which("rclone")
+    if not candidate:
+        try:
+            settings = json.loads((PRIVATE_ROOT / "tools.json").read_text(encoding="utf-8"))
+            if not isinstance(settings, dict):
+                return None
+            candidate = settings.get("rclone_executable")
+        except (OSError, ValueError, TypeError):
+            return None
+    if not isinstance(candidate, (str, Path)):
+        return None
+    path = Path(candidate).expanduser()
+    return str(path) if path.is_absolute() and path.is_file() else None
+
+
 def transfer(args, dialer):
     status = dialer.probe()
     if not status["ready"]:
         return {"status": "blocked", "reason": "no_verified_direct_route", **status}, 2
-    binary = args.rclone or shutil.which("rclone")
+    binary = rclone_binary(args.rclone)
     if not binary or not Path(binary).is_file():
         raise DriveError("Install official rclone locally; no transfer was attempted")
     config = validate_config(args.config, args.remote)
@@ -478,7 +497,7 @@ def remote_operation(args, dialer):
     status = dialer.probe()
     if not status["ready"]:
         return {"status": "blocked", "reason": "no_verified_direct_route", **status}, 2
-    binary = args.rclone or shutil.which("rclone")
+    binary = rclone_binary(args.rclone)
     if not binary or not Path(binary).is_file():
         raise DriveError("Official rclone is required")
     config = validate_config(args.config, args.remote)
@@ -526,9 +545,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Offline interface/dependency inventory; no credentials printed")
-    for name in ("probe", "upload", "list", "download", "quota"):
+    for name in ("probe", "discover", "authorize", "upload", "list", "download", "quota"):
         part = sub.add_parser(name)
         part.add_argument("--interface", required=True)
+        part.add_argument("--route-cache", type=Path)
+        if name == "discover":
+            part.add_argument("--limit", type=int, default=256)
+        if name == "authorize":
+            part.add_argument("--client-json", type=Path, required=True)
+            part.add_argument("--allow-browser-proxy", action="store_true")
         if name == "upload":
             part.add_argument("--source", type=Path, required=True)
             part.add_argument("--destination", required=True)
@@ -536,17 +561,17 @@ def main(argv=None):
             part.add_argument("--folder", default="")
             if name == "download":
                 part.add_argument("--destination", type=Path, required=True)
-        if name != "probe":
+        if name not in {"probe", "discover"}:
             part.add_argument("--remote", default="gdrive")
             part.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
             part.add_argument("--rclone", type=Path)
-            part.add_argument("--timeout", type=int, default=3600)
+            part.add_argument("--timeout", type=int, default=600 if name == "authorize" else 3600)
     plan = sub.add_parser("plan", help="Offline allowlisted artifact inventory")
     plan.add_argument("--source", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "doctor":
-            result = {"status": "inventory", "rclone_installed": bool(shutil.which("rclone")),
+            result = {"status": "inventory", "rclone_installed": bool(rclone_binary()),
                       "private_config_present": DEFAULT_CONFIG.is_file(),
                       "interfaces": [{"name": r.name, "index": r.index, "physical": r.physical}
                                      for r in interfaces()], "proxy_fallback": False}
@@ -556,8 +581,28 @@ def main(argv=None):
             result = {"files": files, "excluded": excluded, "network_used": False}
             code = 0
         else:
-            dialer = Dialer(choose_route(args.interface))
-            if args.command == "probe":
+            import yun_drive_routes as routes
+            route = choose_route(args.interface)
+            cache = args.route_cache or routes.CACHE
+            dialer = Dialer(route)
+            dialer.endpoints = routes.load_cache(route, cache)
+            if args.command == "discover":
+                def verify_endpoint(address):
+                    pinned = {host: [address] for host, _ in GOOGLE_PROBES}
+                    return Dialer(route, timeout=3, pins=pinned).probe()
+                result = routes.discover(route, bind_socket, verify_endpoint, args.limit)
+                if result["ready"]:
+                    routes.save_cache(route, result, cache)
+                code = 0 if result["ready"] else 2
+            elif args.command == "authorize":
+                import yun_drive_auth as oauth
+                try:
+                    result = oauth.authorize(args, dialer, rclone_binary, hidden_run)
+                    code = 0
+                except oauth.AuthorizationError as error:
+                    result = {"status": "blocked", "reason": str(error), "proxy_fallback": False}
+                    code = 2
+            elif args.command == "probe":
                 result = dialer.probe()
                 code = 0 if result["ready"] else 2
             else:

@@ -33,7 +33,16 @@ jobs:
 
       - name: Test integrated Endnote service without production credentials
         working-directory: components/endnote
-        run: python -m unittest discover -s tests -v
+        run: |
+          python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          for case, detail in result.errors + result.failures:
+              escaped = detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title={case.id()}::{escaped}")
+          raise SystemExit(0 if result.wasSuccessful() else 1)
+          PY
 
       - name: Test Tianhe and cloud adapters without credentials
         run: |

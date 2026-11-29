@@ -112,9 +112,24 @@ class WindowsContractTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[1], "printf %s 'hello world'")
 
 
+def native_sftp_pipe_available():
+    """A file existing is insufficient when native OpenSSH cannot run headlessly."""
+    server = Path("C:/Windows/System32/OpenSSH/sftp-server.exe")
+    client = Path("C:/Windows/System32/OpenSSH/sftp.exe")
+    if os.name != "nt" or not server.is_file() or not client.is_file():
+        return False
+    try:
+        result = subprocess.run([str(client), "-D", str(server), "-b", "-"],
+                                input="quit\n", capture_output=True, encoding="utf-8",
+                                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 @unittest.skipUnless(os.name == "nt", "native Windows integration")
 class WindowsExecutionTests(unittest.TestCase):
-    @unittest.skipUnless(Path("C:/Windows/System32/OpenSSH/sftp-server.exe").is_file(), "local Windows SFTP server executable required")
+    @unittest.skipUnless(native_sftp_pipe_available(), "native OpenSSH SFTP pipe transport unavailable")
     def test_real_sftp_upload_download_unicode_spaces_and_hash(self):
         # Exercise the actual Windows SFTP server over pipes; no listening service or firewall changes.
         with tempfile.TemporaryDirectory(prefix="yun-sftp-") as temporary:
@@ -126,7 +141,7 @@ class WindowsExecutionTests(unittest.TestCase):
             value = windows_target()
             files = (Path(value["identity_file"]), Path(value["known_hosts_file"]))
             def local_sftp(argv, **kwargs):
-                return subprocess.run(["sftp.exe", "-D", "C:/Windows/System32/OpenSSH/sftp-server.exe", "-b", "-"], input=kwargs["input_text"], capture_output=True, encoding="utf-8", timeout=20)
+                return subprocess.run(["sftp.exe", "-D", "C:/Windows/System32/OpenSSH/sftp-server.exe", "-b", "-"], input=kwargs["input_text"], capture_output=True, encoding="utf-8", timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
             with mock.patch.object(yun, "resolved_connection_files", return_value=files), mock.patch.object(yun, "run_external", side_effect=local_sftp):
                 self.assertEqual(yun.windows_transfer(value, source, str(remote), upload=True, dry_run=False), 0)
                 self.assertEqual(yun.windows_transfer(value, fetched, str(remote), upload=False, dry_run=False), 0)

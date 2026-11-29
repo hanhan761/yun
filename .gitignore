@@ -9,7 +9,6 @@ venv/
 .yun/
 results/
 *.log
-
 # Credentials and operational metadata never belong in this repository.
 .env
 .env.*
@@ -24,12 +23,10 @@ targets.json
 known_hosts*
 secrets/
 local/
-
 # Agent-local planning files.
 task_plan.md
 findings.md
 progress.md
-
 # Encrypted credentials and local HPC identity/configuration stay private.
 *.dpapi
 *.pfx
@@ -39,3 +36,13 @@ query-observers.json
 private-tianhe/
 *tianhe*-password.json
 *credential*.json
+# Unified workflow private data
+.local/
+.builddeps/
+delivery/
+**/delivery/
+*.db*
+*.sqlite*
+*rclone*.conf
+*token*.json
+*credentials*.json

@@ -25,10 +25,15 @@ jobs:
 
       - name: Compile and test control plane
         run: |
-          python -m py_compile scripts/yunctl.py
+          python -m py_compile scripts/yunctl.py scripts/yun.py scripts/yun_drive.py
+          python scripts/yun.py --help
           python -m unittest discover -s tests -v
           python scripts/yunctl.py --help
           bash -n scripts/yun_job_runner.sh
+
+      - name: Test integrated Endnote service without production credentials
+        working-directory: components/endnote
+        run: python -m unittest discover -s tests -v
 
       - name: Test Tianhe and cloud adapters without credentials
         run: |

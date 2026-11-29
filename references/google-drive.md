@@ -1,0 +1,69 @@
+# Google Drive：不使用现有梯子套餐的云端归档
+
+## 先分清两个结果
+
+- “绕过梯子”指本次归档的 DNS、HTTPS 文件传输没有经过本机付费代理或 TUN。
+- 这不等于没有宽带流量、不占 Google 存储空间，也不承诺其他网络供应商免费。
+- 零代理回退是程序保证的执行约束；线路能否连通 Google 是必须实测的外部条件。没有线路时只能报告 blocked，不能声称已经实现可用上传。
+- 节点标注 0.01 倍率仍然会扣套餐。不要默认更换当前节点、关闭 TUN，或把“不使用系统 HTTP 代理”当作绕过 TUN 的证明。
+
+## 实际工作方式
+
+上传器启动一个仅监听 127.0.0.1、带随机凭据的临时 CONNECT 网关。所有 rclone HTTPS 请求通过这个网关，网关只接受 Google API、账户与文件域名的 443 端口：
+
+- Windows 用 IP_UNICAST_IF / IPV6_UNICAST_IF 指定物理网卡；Linux 用 SO_BINDTODEVICE。无法设置就失败，不退化为只绑定源 IP。
+- DNS 也通过同一物理网卡向该网卡的 DNS 服务器查询，不调用系统的代理/Fake-IP 解析回退。
+- 拒绝回环、内网和 Fake-IP 目标；TLS 证书仍由探测器/rclone 正常验证。
+- 清除子进程继承的代理与 RCLONE_* 覆盖，禁止私有配置中绕过网关的 global.* / override.* 传输选项。不开放任意 rclone 参数透传。
+- 网关随本次操作退出，不改系统代理、路由、SSH 或桌面客户端设置。其字节统计是本次物理直连的线缆流量，不是梯子服务商账单。
+- 这不是可对抗恶意二进制的系统沙箱。仅使用官方来源、已验证的 rclone；不要换成未知可执行文件。
+
+当前支持 Windows 与 Linux；无法识别出唯一可用物理网卡时，明确指定 doctor 列出的接口。Linux 权限不足、只有本地 DNS stub 或容器虚拟网卡时会停止，不能为继续上传自动提升权限或修改系统网络。
+
+## 依赖与首次授权
+
+1. 安装官方 rclone；不要用不明“免流”客户端。当前机器没有时，先交付代码与网络诊断，不虚报依赖就绪。
+2. 仅在已验证可达 Google 的网络/授权目标上完成 rclone 的 Google Drive OAuth 授权。默认远端名 gdrive；最小用途使用 drive.file 范围，访问既有文件所需范围另按用户请求选择。
+3. 配置保存在用户私有目录 ~/.config/yun/drive/rclone.conf；也可用 --config 指定另一个仓库外的既有私有配置。授权必须由用户在浏览器中完成，不能索取验证码或让用户把令牌贴到聊天中。
+4. 不读取、提取或复制 Google Drive 桌面版、浏览器或连接器的令牌。没有 API 授权就是缺失条件，不以桌面版已登录代替。
+5. rclone 的交互配置是用户明确启动的交互终端流程，不在隐藏的无人值守命令中假装完成。配置信息不进入 Git 或技能包；端到端传输前仍须使用本技能再次验证线路。
+
+参考：[rclone Drive](https://rclone.org/drive/)、[Google OAuth 桌面应用入门](https://developers.google.com/workspace/drive/api/quickstart/python)。
+
+## 使用
+
+在统一技能根目录：
+
+~~~text
+python scripts/yun.py drive doctor
+python scripts/yun.py drive plan --source /approved/run/artifacts
+python scripts/yun.py drive probe --interface WLAN
+python scripts/yun.py drive upload --interface WLAN --source /approved/run/artifacts --destination project/run-id --rclone /path/to/rclone
+python scripts/yun.py drive list --interface WLAN --folder project --rclone /path/to/rclone
+python scripts/yun.py drive quota --interface WLAN --rclone /path/to/rclone
+python scripts/yun.py drive download --interface WLAN --folder project/run-id --destination /approved/downloads/run-id --rclone /path/to/rclone
+~~~
+
+接口名必须来自实际 doctor，不跨机器照抄 WLAN。--rclone 可省略并使用 PATH 中的官方安装；配置路径与远端名可用 --config 和 --remote 修改。探测不需要 OAuth，也不会上传文件。
+
+### 产物与验收
+
+- plan 完全离线，列出准确文件和排除项。密钥、OAuth/账号凭据、状态库、日志、.env、私有目录和链接默认排除；不要上传整个用户目录或 PEM。
+- upload 按文件清单 copy，使用 immutable 防止覆盖差异对象，不调用 sync/delete，也不删除本机副本；随后单向 checksum check。
+- download 也只复制，避免覆盖已有差异文件，之后独立校验。文件入口的挂载不等于所有云端文件已经下载。
+- ready 只表示 DNS/TCP/TLS/HTTP 可达；authenticated / uploaded / verified 是不同阶段。程序只在复制与校验都成功时返回 verified。
+- 超时、认证或配额错误、线路断开，都不切换代理；只重试有界次数。复制可能部分完成，重跑前检查原路径，不删除已完成内容。
+- 没有用户选定的文件，不为了验收随便上传私人文件。离线与回环测试不能代替账号真实上传。
+
+rclone 提供 Google Drive 的分块/可恢复传输；是否可以跨进程继续同一中断会话由后端实际行为决定，不保证无条件续传。[Google 上传机制](https://developers.google.com/workspace/drive/api/guides/manage-uploads)。
+
+## 与 Yun、Endnote 串联
+
+- 数据已在用户选定远端：先用 Yun probe 验证目标，再在该机器只读检查实际物理出口。它可直连且用户已授权归档时，才把无凭据工具部署到批准目录并在该机使用其既有私有 OAuth 配置。不要把远端数据下载回本机再传上云。
+- 数据在本机且本机不能直连：先保留产物并报告阻塞。只有用户已明确选择一个可直连的授权中转目标，并验证本机到中转、以及中转到 Google 两段都不经过付费梯子，才能按既有 Yun 文件传输流程中转。不能假定任意 3090/4090 都有这条线路。
+- 上传成功后才能报告归档成功；可在用户要求的 Endnote 通知流程中报告真实阶段。公开邮件模板不支持任意正文，不把云盘公开分享链接、OAuth 或秘密写入通知。
+- 计算成功和归档失败分开记录。无网络时不重复计算、不删除结果、不创建额外开始邮件。
+
+## Google Drive 桌面版
+
+桌面版仍可用来浏览和管理云盘，但普通自动同步不会经过本技能的传输保护。因此不能将“桌面版已安装”“缓存放 D 盘”或“选择直接连接”当作不扣梯子流量的保证。严格归档使用上述 drive 命令；不要自动勾选桌面、文档等目录上传。

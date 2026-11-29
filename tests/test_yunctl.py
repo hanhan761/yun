@@ -486,7 +486,7 @@ class PackageTests(unittest.TestCase):
         self.assertIn("$yun", skill)
         self.assertIn("import-pem", skill)
         self.assertIn("self-describing", skill)
-        self.assertIn('display_name: "云"', metadata)
+        self.assertIn('display_name: "云 · 计算、提醒与云盘"', metadata)
         self.assertIn("allow_implicit_invocation: true", metadata)
 
     def test_cloudflare_prefers_official_connection_with_manual_fallback(self) -> None:

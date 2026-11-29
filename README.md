@@ -1,6 +1,40 @@
-# 云（`/yun`）
+# 云：计算 · 提醒 · 云盘
 
-一个可移交给其他 Codex 智能体使用的 Linux / Windows SSH 控制 Skill：每台主机一个自描述 RSA-4096 PEM。换控制电脑时只携带 Skill 和 PEM，即可重建安全连接。支持两种系统的日常运维和文件传输、Linux 上的持久计算，以及“初始化文件夹”：本机开发代码，远端存储数据并运行任务。
+一个统一 Codex Skill：Yun 管已授权主机与计算，Endnote 管真实状态与邮件提醒，Google Drive 管实验产物归档。
+
+| 功能 | 统一入口 |
+| --- | --- |
+| 主机、文件与任务 | `python scripts/yun.py machine --help` |
+| 工作区 | `python scripts/yun.py workspace --help` |
+| 实验邮件提醒 | `python scripts/yun.py notify --help` |
+| 巡检和有限恢复 | `python scripts/yun.py recover --help` |
+| 云盘上传、下载、列表与容量 | `python scripts/yun.py drive --help` |
+
+**不消耗现有梯子套餐是云盘传输的硬约束，不是可用性承诺。** 工具只允许物理网卡直连，直连失败就停止，不回退代理；0.01 倍率也不算零流量。未完成真实授权与上传校验前，不称“云盘已接通”。详见[云盘说明](references/google-drive.md)。
+
+## 安装统一技能
+
+按 `package-files.json` 白名单将源码复制到 `~/.codex/skills/yun`，运行 `python scripts/check_package.py` 验证。不要复制整个仓库、私有配置或运行残留。
+
+`compat/endnote/SKILL.md` 可替换旧 endnote 技能入口，使旧称呼转向统一 yun。原私有 Yun 登记表、Endnote 收件人和任务、Google OAuth 配置留在用户目录，不迁移到仓库。Google 传输另需官方 rclone 与用户私有授权；桌面版登录不自动提供 API 授权。
+
+## 仓库合并
+
+本仓库是统一入口。原 endnote 服务以保留 Git 历史的 subtree 合入 [components/endnote](components/endnote)，可继续按它自己的 AGENTS.md 和部署文档维护；本次整合不会部署生产服务，也不会删掉或归档原仓库。同步机制见[整合说明](docs/INTEGRATION.md)。
+
+验证：
+
+~~~text
+python -m unittest discover -s tests -v
+python -m unittest discover -s scripts -p test_*.py -v
+python -m unittest discover -s components/endnote/tests -v
+python scripts/yun.py drive doctor
+~~~
+
+## 原 Yun 主机与工作区能力
+
+
+一个可移交给其他 Codex 智能体使用的 Linux / Windows SSH 控制 Skill：每台主机一个自描述 RSA-4096 PEM。换控制电脑时只携带 Skill 和 PEM，即可重建安全连接。支持两种系统的日常运维和文件传输、Linux 上的持久计算、站点专用 HPC 批处理，以及“初始化文件夹”：本机开发代码，远端存储数据并运行任务。
 
 ![Yun 示意图：本机开发，通过已验证连接使用远端存储与计算](assets/yun-workspace-hero.png)
 
@@ -11,12 +45,6 @@ Windows 接入见 [references/windows.md](references/windows.md)。登记时加
 `exec` 运行原生程序，`exec-script` 执行本地 UTF-8 `.ps1`，`upload` / `download`
 通过 SFTP 处理 `C:/...` 路径。原有 Linux PEM 可继续使用，无需重新生成。
 Windows 的 `tmux` 后台计算和远程桌面操作尚不支持。
-
-## 天河超算与私有配置
-
-支持经身份固定的 Tianhe/aTrust 密码会话、只读预检和队列检查，以及经过确认和脚本 SHA256 校验的 PEM 路线站点提交。具体账号、地址、指纹、密码和现有作业信息由用户各自保存在本机，不随此仓库分享；密码会话本身不执行提交。详见 [天河连接](references/tianhe-connection.md)、[作业验收](references/tianhe-dft.md)与[接入诊断](references/tianhe-access-recovery.md)。
-
-公开版将账号、地址和云端接口改为本机配置；个性化安装中的旧 DPAPI 密文不自动迁移，需在用户授权下重新登记。私人项目档案、历史作业及特定科学方法不包含在公开包中，应从各自项目获取。
 
 ## 两件套已经闭环
 
@@ -78,7 +106,7 @@ python scripts/yunctl.py bundle-pem my-server
 
 `bundle-pem` 先在同目录创建受限临时候选，确认 OpenSSH 解析出的 client fingerprint 完全不变，再原子替换原 PEM。不会留下第二份持久私钥，也不会改变服务器上的公钥。此后只需要携带 Skill 和这个 PEM。
 
-完整接入见 [references/onboarding.md](references/onboarding.md)，普通运维见 [references/servers.md](references/servers.md)，持久计算闭环见 [references/compute.md](references/compute.md)。
+完整接入见 [references/onboarding.md](references/onboarding.md)，普通运维见 [references/servers.md](references/servers.md)，Linux tmux 持久计算闭环见 [references/compute.md](references/compute.md)，超算/HPC 基础模块见 [references/supercomputer.md](references/supercomputer.md)，外部计算结果与多场景模板见 [references/supercomputer-scenarios.md](references/supercomputer-scenarios.md)。
 
 ## 初始化文件夹
 

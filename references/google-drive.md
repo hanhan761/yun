@@ -37,7 +37,7 @@
 3. 配置保存在用户私有目录 ~/.config/yun/drive/rclone.conf；也可用 --config 指定另一个仓库外的既有私有配置。授权必须由用户在浏览器中完成，不能索取验证码或让用户把令牌贴到聊天中。
 4. 不读取、提取或复制 Google Drive 桌面版、浏览器或连接器的令牌。没有 API 授权就是缺失条件，不以桌面版已登录代替。
 5. 自带 `drive authorize` 使用用户提供的桌面 OAuth 客户端 JSON、随机 loopback 回调、state 与 PKCE。仅在用户已明确允许首次浏览器登录使用原有代理时传 `--allow-browser-proxy`；这个例外不扩展到令牌交换、刷新或文件传输。令牌交换仍走已验证物理直连；拒绝授权、超时或直连失败即停止。不会读取桌面端或连接器令牌。
-6. JSON 和生成的 rclone.conf 均留在仓库外私有目录，配置只新建不覆盖。rclone client_secret 的 obscure 是编码而非加密，应按凭据保护。Testing 状态可能导致刷新令牌约 7 天失效，需要长期使用时按 Google 官方规则处理发布状态，不能通过代理刷新来掩盖授权失效。配置信息不进入 Git 或技能包；端到端传输前仍须使用本技能再次验证线路。
+6. JSON 和生成的 rclone.conf 均留在仓库外私有目录，配置只新建不覆盖。rclone 的 OAuth client_secret 选项使用原值而不是 obscure 编码；它和 token 都属于私有凭据，只留在受保护的用户配置中，不能输出或发布。Testing 状态可能导致刷新令牌约 7 天失效，需要长期使用时按 Google 官方规则处理发布状态，不能通过代理刷新来掩盖授权失效。配置信息不进入 Git 或技能包；端到端传输前仍须使用本技能再次验证线路。
 
 参考：[rclone Drive](https://rclone.org/drive/)、[Google OAuth 桌面应用入门](https://developers.google.com/workspace/drive/api/quickstart/python)。
 

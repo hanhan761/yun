@@ -99,20 +99,15 @@ def token_exchange(dialer, fields):
     return result
 
 
-def save_config(path, remote, client, token, binary, hidden_run):
+def save_config(path, remote, client, token):
     path = Path(path).expanduser().resolve()
     if path.is_relative_to(Path(__file__).resolve().parents[1]) or path.exists():
         raise AuthorizationError("new_private_config_path_required")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,62}", remote):
         raise AuthorizationError("invalid_remote_name")
-    # Rclone's reversible obfuscation is its required config encoding, not encryption.
-    # The secret travels only over private stdin, never argv or tool output.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RCLONE_")}
-    obscured = hidden_run([str(binary), "obscure", "-"], input=client["client_secret"].encode(),
-                          capture_output=True, env=env, timeout=10)
-    if obscured.returncode:
-        raise AuthorizationError("client_config_encoding_failed")
-    encoded = obscured.stdout.decode("ascii").strip()
+    # OAuth client_secret is a Sensitive (not IsPassword) rclone option.
+    # Rclone consumes its literal value; obscure encoding would break refresh.
+    # This credential-bearing config must remain private, like its token.
     lifetime = token.get("expires_in", 3600)
     if type(lifetime) is not int or not 1 <= lifetime <= 86400:
         raise AuthorizationError("invalid_token_expiry")
@@ -120,7 +115,7 @@ def save_config(path, remote, client, token, binary, hidden_run):
     saved_token = {"access_token": token["access_token"], "refresh_token": token["refresh_token"],
                    "token_type": "Bearer", "expiry": expiry}
     parser = configparser.ConfigParser(interpolation=None)
-    parser[remote] = {"type": "drive", **client, "client_secret": encoded,
+    parser[remote] = {"type": "drive", **client,
                       "scope": "drive.file", "token": json.dumps(saved_token, separators=(",", ":"))}
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -169,7 +164,7 @@ def authorize(args, dialer, find_binary, hidden_run):
         token = token_exchange(dialer, {"client_id": client["client_id"],
             "client_secret": client["client_secret"], "code": result["code"],
             "code_verifier": verifier, "redirect_uri": redirect, "grant_type": "authorization_code"})
-        save_config(config, args.remote, client, token, binary, hidden_run)
+        save_config(config, args.remote, client, token)
         return {"status": "authorized", "remote": args.remote, "scope": "drive.file",
                 "browser_network_exception": "user-approved one-time login",
                 "token_exchange_proxy_used": False, "file_upload_verified": False}

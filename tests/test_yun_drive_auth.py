@@ -5,7 +5,6 @@ import http.client
 import importlib.util
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -70,30 +69,25 @@ class AuthTests(unittest.TestCase):
                 auth.authorize(args, dialer, mock.Mock(), mock.Mock())
             browser.assert_not_called()
 
-    def test_config_secret_is_stdin_only_and_existing_config_is_preserved(self):
+    def test_config_matches_native_oauth_format_and_existing_config_is_preserved(self):
         path = self.path / "rclone.conf"
-        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, b"synthetic-obscured\n", b""))
-        auth.save_config(path, "gdrive", self.client, self.token, "rclone.exe", runner)
-        command = runner.call_args.args[0]
-        self.assertEqual(command, ["rclone.exe", "obscure", "-"])
-        self.assertEqual(runner.call_args.kwargs["input"], b"synthetic-secret")
+        auth.save_config(path, "gdrive", self.client, self.token)
         text = path.read_text()
-        self.assertNotIn("synthetic-secret", text)
         parser = configparser.ConfigParser()
         parser.read_string(text)
+        # rclone oauthutil.OverrideCredentials consumes the value literally.
+        self.assertEqual(parser["gdrive"]["client_secret"], self.client["client_secret"])
         self.assertEqual(parser["gdrive"]["scope"], "drive.file")
         self.assertEqual(json.loads(parser["gdrive"]["token"])["refresh_token"], "synthetic-refresh")
         with self.assertRaises(auth.AuthorizationError):
-            auth.save_config(path, "gdrive", self.client, self.token, "rclone.exe", runner)
+            auth.save_config(path, "gdrive", self.client, self.token)
         self.assertEqual(path.read_text(), text)
-        self.assertEqual(runner.call_count, 1)
 
     def test_invalid_lifetime_does_not_write_config(self):
-        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, b"synthetic-obscured", b""))
         for lifetime in (0, 86401, True, "3600"):
             path = self.path / "invalid.conf"
             with self.assertRaises(auth.AuthorizationError):
-                auth.save_config(path, "gdrive", self.client, {**self.token, "expires_in": lifetime}, "rclone.exe", runner)
+                auth.save_config(path, "gdrive", self.client, {**self.token, "expires_in": lifetime})
             self.assertFalse(path.exists())
 
 if __name__ == "__main__":

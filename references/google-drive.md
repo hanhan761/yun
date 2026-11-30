@@ -41,6 +41,16 @@
 
 参考：[rclone Drive](https://rclone.org/drive/)、[Google OAuth 桌面应用入门](https://developers.google.com/workspace/drive/api/quickstart/python)。
 
+### 个人长期授权：优先 Personal mode
+
+仅本人使用时，优先采用 Google 官方 [Personal mode 快速接入](https://support.google.com/cloud/answer/15544987?hl=en#quick-setup-for-personal-use-personal-mode)，入口为 https://console.cloud.google.com/auth/overview/personal 。它只允许创建者自己的 Google 账号授权，不需要品牌或权限验证，也不受 Testing 的 7 天测试令牌到期限制。无需为了个人云盘使用先搭建首页、隐私政策网站、购买域名或上传徽标。只有需要对其他账号提供应用时，才评估 External 发布路线及其真实要求。
+
+1. 使用拥有目标云盘的 Google 账号创建 Personal 项目，客户端选择 Desktop app，下载 JSON，并确认该项目已启用 Google Drive API。Personal 是新应用创建时的一次性选择，已有 External/Internal 项目不能直接转换；保留原项目，不为迁移撤销授权或删除文件。
+2. 用户提供本机 JSON 路径，由浏览器本人确认授权；仍只请求 drive.file。模式与应用类型是不同概念，JSON 的 installed 只能证明桌面类型，不能单独证明项目是 Personal。按 Google 控制台确认的模式记录，不把“令牌响应没给到期字段”当作永久有效的证明。
+3. 已有可用配置时，先用 authorize 的 --config 指向另一个仓库外、尚不存在的私有候选配置。不覆盖原配置；验证同一 Google 账号、真实上传/下载与校验、强制过期副本触发的直连刷新，再保留原私有配置备份并原子切换默认连接。候选失败保留原连接，不自动回退到代理。
+4. drive.file 的可见范围与应用关联。换 OAuth 项目后，旧应用创建的文件不保证自动对新应用可见；保留旧连接并分别报告。不能为消除可见性差异而擅自扩大为整个云盘权限。
+5. Personal 不等于令牌永不失效；用户撤销授权等情形仍需处理。accessNotConfigured 优先核对新项目的 Drive API，client_user_mismatch 核对创建者账号；它们不是代理故障，不反复更换线路或重新创建凭据。
+
 ## 使用
 
 在统一技能根目录：

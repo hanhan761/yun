@@ -393,7 +393,7 @@ def validate_config(path, remote):
 def excluded_name(name):
     lowered = name.casefold()
     return (lowered in DENY_NAMES or lowered.startswith((".env", "id_rsa", "id_ed25519")) or
-            any(word in lowered for word in ("credential", "token", "password", "rclone.conf")) or
+            any(word in lowered for word in ("credential", "token", "password", "rclone.conf", "client_secret", "client-secret", "service_account", "authorized_user")) or
             Path(lowered).suffix in DENY_SUFFIXES)
 
 
@@ -542,6 +542,10 @@ def remote_operation(args, dialer):
 
 
 def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "archive":
+        import yun_drive_archive
+        return yun_drive_archive.main(arguments[1:], sys.modules[__name__])
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Offline interface/dependency inventory; no credentials printed")

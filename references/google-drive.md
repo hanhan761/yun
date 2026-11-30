@@ -80,6 +80,29 @@ python scripts/yun.py drive download --interface WLAN --folder project/run-id --
 
 rclone 提供 Google Drive 的分块/可恢复传输；是否可以跨进程继续同一中断会话由后端实际行为决定，不保证无条件续传。[Google 上传机制](https://developers.google.com/workspace/drive/api/guides/manage-uploads)。
 
+## 可检索、可找回的实验归档
+
+实验数据为释放磁盘而迁出时，使用 drive archive，不要用孤立 upload 当作完整归档。每批有唯一编号、项目/实验说明、源机器和原路径、原文件名/大小/修改时间及 SHA256；云端路径采用 YunArchives/机器/项目/编号/data。每批自带 archive.json 和 README.txt，云端 _catalog 与本机私有目录各有清单副本。记录 Google 文件夹 ID 和私有访问链接，恢复依 ID 定位，文件夹改名或移动不会仅因路径变化失联。不创建公开分享权限。
+
+~~~text
+python scripts/yun.py drive archive put --interface WLAN --source /approved/finished-run --project 项目名 --experiment 实验批次 --machine local --tag 已结束
+python scripts/yun.py drive archive find 项目名
+python scripts/yun.py drive archive find 3090 fatigue.odb
+python scripts/yun.py drive archive show 归档编号
+python scripts/yun.py drive archive index
+python scripts/yun.py drive archive restore 归档编号 --interface WLAN --destination /approved/new-restore-folder
+python scripts/yun.py drive archive restore 归档编号 --interface WLAN --file case/result.odb --destination /approved/single-file-restore
+python scripts/yun.py drive archive pull --interface WLAN
+python scripts/yun.py drive archive pointer 归档编号 --destination /approved/original-project
+~~~
+
+- 源机器可用 local/本机、linux-new/3090、workstation/4090；机器字段记录来源，不授权跨机器下载中转。入口仍只传输当前已批准源，不能把元数据标签当作远端数据已经取回。
+- 本机目录默认在 ~/.config/yun/drive/archives；index 生成离线可搜索 HTML。可用 --catalog 指定另一个仓库外的私有目录。用户说“找某个实验/文件”时，抽取项目、机器、实验标签或文件名调用 find；本机未查到时可 pull 云端清单再查，不能只凭聊天记忆或把一次空搜索当作数据丢失。
+- 普通查询/index/pointer 离线，桌面目录只展示已同步批次；缺少批次先 pull，index --open 仅在用户主动查看时打开浏览器；put/restore/pull 沿用物理网卡网关，无代理回退。restore 只写新目录，按清单取回后独立 SHA256 校验；不会覆盖现有目录，也不执行清理。
+- 归档校验成功后才发布完整清单。目录同步中断仍留本机待完成记录，不称归档闭环完成；pull 重建的是元数据目录，不等于重新验证全部数据。本机坏清单不应隐藏其他有效批次，冲突清单不覆盖。
+- 真正清理前，必须复核本地文件仍对应该归档、所需输入/源码/版本与结果共同可恢复、无活跃任务占用，并做恢复抽检。先用 pointer 在原项目处留“云端归档-编号.txt”，包含原位置、云端链接和 yun 找回方式，再按用户对精确范围的授权处理原件。不能删除指路说明、云端清单或整父目录。当前 archive 命令没有删除功能。
+- 硬链接或重复副本的容量不能相加；先明确规范副本与来源映射再选文件。清单和原路径可能含私有研究信息，仅留在用户私有目录和自己的云盘，不进公共 Git/技能包；OAuth、密钥、原始日志与运行数据库不随归档上传。
+
 ## 与 Yun、Endnote 串联
 
 - 数据已在用户选定远端：先用 Yun probe 验证目标，再在该机器只读检查实际物理出口。它可直连且用户已授权归档时，才把无凭据工具部署到批准目录并在该机使用其既有私有 OAuth 配置。不要把远端数据下载回本机再传上云。

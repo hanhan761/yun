@@ -248,5 +248,87 @@ class ArchivesTests(unittest.TestCase):
         self.assertEqual(result["files"], 2)
         self.assertEqual([f["path"] for f in result["matching_files"]], ["实验结果.txt"])
 
+    def test_handoff_roundtrip_into_empty_catalog_needs_no_chat_or_old_index(self):
+        self.args.purpose = "重绘荷载位移曲线"
+        self.args.run_id = "job-731"
+        self.args.source_version = "synthetic-commit-42"
+        record = self.record()
+        packet = self.root / "packet"
+        exported = archive.export_handoff(record, packet)
+        fresh = archive.Catalog(self.root / "fresh-agent")
+        imported = archive.import_handoff(fresh, exported["manifest"])
+        self.assertFalse(imported["network_used"])
+        for query in ("job-731", "重绘荷载", "synthetic-commit-42", "实验结果.txt"):
+            self.assertEqual(fresh.find(query)[0]["id"], record["id"])
+        self.assertEqual(fresh.load(record["id"])["catalog_status"], "recovered_metadata")
+        self.assertEqual(fresh.load(record["id"])["data_folder_id"], "DataFolder123")
+        text = (packet / "HANDOFF.txt").read_text(encoding="utf-8")
+        self.assertIn("unknown", text)
+        self.assertIn("不证明", text)
+        self.assertNotIn("catalog_status", json.loads((packet / "handoff.json").read_text(encoding="utf-8"))["archive"])
+        self.assertIn("job-731", fresh.render().read_text(encoding="utf-8"))
+        with self.assertRaises(FileExistsError):
+            archive.export_handoff(record, packet)
+
+    def test_handoff_rejects_tampered_and_conflicting_receipts(self):
+        record = self.record()
+        packet = self.root / "packet"
+        exported = archive.export_handoff(record, packet)
+        manifest = Path(exported["manifest"])
+        capsule = json.loads(manifest.read_text(encoding="utf-8"))
+        capsule["archive"]["data_folder_id"] = "ChangedFolder123"
+        manifest.write_bytes(archive.canonical(capsule))
+        with self.assertRaises(archive.ArchiveError):
+            archive.import_handoff(self.catalog, manifest)
+        self.assertEqual(self.catalog.records(), [])
+        capsule["archive"]["manifest_sha256"] = archive.seal(capsule["archive"])
+        manifest.write_bytes(archive.canonical(capsule))
+        self.catalog.save(record)
+        with self.assertRaises(archive.ArchiveError):
+            archive.import_handoff(self.catalog, manifest)
+        self.assertEqual(self.catalog.load(record["id"])["data_folder_id"], "DataFolder123")
+
+    def test_flat_legacy_manifest_import_preserves_unknown_scientific_state(self):
+        record = self.record()
+        for field in archive.CONTEXT_FIELDS:
+            record.pop(field, None)
+        record["manifest_sha256"] = archive.seal(record)
+        manifest = self.root / "archive.json"
+        manifest.write_bytes(archive.canonical(record))
+        archive.import_handoff(self.catalog, manifest)
+        loaded = self.catalog.load(record["id"])
+        self.assertEqual(archive.search_summary(loaded, "")["result_state"], "unknown")
+        self.assertIn("unknown", archive.pointer_text(loaded))
+
+    def test_invalid_scientific_state_blocks_before_any_upload(self):
+        self.args.result_state = "uploaded_therefore_scientifically_correct"
+        transport = self.transport()
+        with self.assertRaises(archive.ArchiveError):
+            archive.put(drive, self.args, transport, self.catalog)
+        transport.upload.assert_not_called()
+        self.args.result_state = "unknown"
+        self.args.purpose = "two\nlines"
+        with self.assertRaises(archive.ArchiveError):
+            archive.put(drive, self.args, transport, self.catalog)
+        transport.upload.assert_not_called()
+
+    def test_put_automatically_publishes_cloud_and_local_handoff_packets(self):
+        transport = self.transport()
+        original = transport.upload.side_effect
+        published = {}
+        def capture(source, destination):
+            if not destination.endswith(("/data", "/_catalog")):
+                for path in Path(source).iterdir():
+                    published[path.name] = path.read_bytes()
+            return original(source, destination)
+        transport.upload.side_effect = capture
+        result = archive.put(drive, self.args, transport, self.catalog)
+        self.assertEqual(set(published), {"archive.json", "README.txt", "HANDOFF.txt", "handoff.json"})
+        manifest = Path(result["handoff"]["manifest"])
+        self.assertTrue(manifest.is_file())
+        self.assertEqual(manifest.read_bytes(), published["handoff.json"])
+        self.assertEqual(json.loads(published["handoff.json"])["archive"]["id"], result["id"])
+
+
 if __name__ == "__main__":
     unittest.main()

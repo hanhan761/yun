@@ -1,6 +1,6 @@
 ---
 name: yun
-description: 统一管理已授权主机与实验：yun 连接和计算、endnote 邮件提醒与有限恢复、Google Drive 云端归档。用户提到 yun/yunskills、实验提醒、云盘归档或不消耗梯子流量的上传时使用；云盘仅走已验证物理网卡直连，失败不回退代理。
+description: 统一管理已授权主机与实验：yun 连接和计算、endnote 邮件提醒与有限恢复、Google Drive 云端归档。用户提到 yun/yunskills、实验提醒、云盘归档、归档交接/找回或不消耗梯子流量的上传时使用；云盘仅走已验证物理网卡直连，失败不回退代理。
 ---
 
 通过 `$yun` 或旧称 yunskills 调用本统一技能。
@@ -15,6 +15,7 @@ description: 统一管理已授权主机与实验：yun 连接和计算、endnot
 | 项目工作区 | `python scripts/yun.py workspace ...` | [工作区](references/workspace.md) |
 | 实验邮件提醒 | `python scripts/yun.py notify ...` | [Endnote 流程](references/endnote/workflow.md) |
 | 已批准任务的有限恢复 | `python scripts/yun.py recover ...` | [恢复契约](references/endnote/recovery.md) |
+| 实验归档交接、跨 Agent 查找与取回 | `python scripts/yun.py drive archive ...` | [归档交接协议](references/archive-handoff.md) |
 | Google Drive 文件、容量与归档 | `python scripts/yun.py drive ...` | [云盘与零梯子流量传输](references/google-drive.md) |
 
 ### 实验到归档的闭环
@@ -24,6 +25,8 @@ description: 统一管理已授权主机与实验：yun 连接和计算、endnot
 3. 实验结束分别核验退出码、科学结果与请求产物。需要归档时，先 `drive plan` 核对所选产物，普通 DNS 直连失败时用 `drive discover` 寻找 Google 前端，再 `drive probe` 核验该机器的物理直连线路。
 4. 实验迁出以释放磁盘时用 `drive archive put` 生成本机/云端双份清单、稳定云端链接和可搜索目录；`archive find` 查找、`archive restore` 校验取回。单独 `drive upload` 只算复制，不删除源文件或云端已有对象；校验通过才称“归档完成”。计算成功而归档受阻时，分别报告，不伪造归档成功或重复启动实验。
 5. 无可用直连线路就停止归档，保留本地产物。不能使用 0.01 倍率、普通代理、全局 TUN、付费中转或桌面端自动同步来冒充“零梯子流量”。远端归档仅在已选授权目标上验证、执行；不自动购买服务器或换目标。
+
+交接或接手实验数据时，先读 [归档交接协议](references/archive-handoff.md)。定位以双端清单、归档编号和稳定文件夹 ID 为准，不依赖旧聊天；归档 Agent 必须交付用途/来源、文件清单与接手包，使用 Agent 先查询核对再校验取回。科学状态和文件传输状态分别记录。
 
 Google Drive 桌面版安装或登录不证明上传不扣流量。严格传输仅使用本技能的 `drive` 入口；它把 DNS 与 HTTPS 连接绑定物理网卡，不修改系统代理、TUN 或全局路由，无代理回退。网络探测成功也不等于 Google 已授权或文件已上传。
 

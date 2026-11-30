@@ -13,6 +13,7 @@
     "docs/INTEGRATION.md",
     "package-files.json",
     "references/aliyun.md",
+    "references/archive-handoff.md",
     "references/cloudflare.md",
     "references/compute.md",
     "references/control-plane.md",

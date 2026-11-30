@@ -103,6 +103,10 @@ python scripts/yun.py drive archive pointer 归档编号 --destination /approved
 - 真正清理前，必须复核本地文件仍对应该归档、所需输入/源码/版本与结果共同可恢复、无活跃任务占用，并做恢复抽检。先用 pointer 在原项目处留“云端归档-编号.txt”，包含原位置、云端链接和 yun 找回方式，再按用户对精确范围的授权处理原件。不能删除指路说明、云端清单或整父目录。当前 archive 命令没有删除功能。
 - 硬链接或重复副本的容量不能相加；先明确规范副本与来源映射再选文件。清单和原路径可能含私有研究信息，仅留在用户私有目录和自己的云盘，不进公共 Git/技能包；OAuth、密钥、原始日志与运行数据库不随归档上传。
 
+## 跨 Agent 接手
+
+归档 Agent 与使用 Agent 不同时，按 [归档交接协议](archive-handoff.md) 执行。archive put 自动保存本机/云端 HANDOFF.txt 与 handoff.json；可用 archive handoff 单独导出，archive import 离线导入，再 restore 校验。--purpose、--run-id、--source-version、--result-state 记录可核验的用途与来源；科学状态默认 unknown，不因上传成功而改变。
+
 ## 与 Yun、Endnote 串联
 
 - 数据已在用户选定远端：先用 Yun probe 验证目标，再在该机器只读检查实际物理出口。它可直连且用户已授权归档时，才把无凭据工具部署到批准目录并在该机使用其既有私有 OAuth 配置。不要把远端数据下载回本机再传上云。

@@ -18,6 +18,7 @@
     "references/compute.md",
     "references/control-plane.md",
     "references/endnote/efficiency.md",
+    "references/endnote/progress-integrity.md",
     "references/endnote/recovery.md",
     "references/endnote/workflow.md",
     "references/fragile-production-deployments.md",

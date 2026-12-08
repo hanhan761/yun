@@ -18,6 +18,10 @@ description: 统一管理已授权主机与实验：yun 连接和计算、endnot
 | 实验归档交接、跨 Agent 查找与取回 | `python scripts/yun.py drive archive ...` | [归档交接协议](references/archive-handoff.md) |
 | Google Drive 文件、容量与归档 | `python scripts/yun.py drive ...` | [云盘与零梯子流量传输](references/google-drive.md) |
 
+### 进度真实性
+
+实验进度、完成汇报和归档清理前阅读 [进度可信判定](references/endnote/progress-integrity.md)。优先读取独立 assessment；未接入或证据过期必须明确未核验／未知，不能用心跳、退出零或自报 100% 代替完成证据。
+
 ### 实验到归档的闭环
 
 1. 沿用项目已授权目标和真实任务；连接、只读巡检、通知、执行、归档是不同动作，不能相互扩大授权。

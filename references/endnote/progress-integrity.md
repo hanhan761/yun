@@ -2,6 +2,8 @@
 
 必须区分声明、执行证据、数值回执和验收。先查询 Endnote 任务详情的 assessment（或 GET /v1/tasks/{id}/assessment）；reported_status、心跳、原始 metrics 和 HTTP 200 均不是独立证据。汇报必须带任务 ID、checked_at、进度单位及证据摘要；无 assessment 时明确“未独立核验”，不得自行补百分比。
 
+日常看板的 display/display_summary 用于区分上报运行、排队、失败、结束和失联，不是验收证明。未核验不能覆盖原上报状态；查询真实进度和交接仍以 assessment 及其独立证据为准，不能把“上报结束”或上报计数满额当成已验收。
+
 ## 新批次
 
 由可信控制器从原任务要求冻结契约、主机／作业身份、代码／配置／验收版本、总量及单位。执行 Agent 只持 task_key。独立采集器凭据和只读来源配置由服务运维持有；不得把原 Agent 的 summary/passed 字段当成科学验收。新批次使用新任务，不修改旧分母、终态或验收门槛。

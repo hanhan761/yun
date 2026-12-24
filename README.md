@@ -2,6 +2,8 @@
 
 一个统一 Codex Skill：Yun 管已授权主机与计算，Endnote 管真实状态与邮件提醒，Google Drive 管实验产物归档。
 
+**只需要 Google 云盘归档？** 使用 [Yun Drive 独立版](https://github.com/hanhan761/yun/tree/yun-drive)（[下载 ZIP](https://github.com/hanhan761/yun/archive/refs/heads/yun-drive.zip)）。解压后将含 SKILL.md 的文件夹改名为 `yun-drive`，放入 `~/.codex/skills/`。独立版不包含服务器管理、调度和账号配置；接收人用自己的 Google 账号授权，无需提供 SSH 密钥。共享数据请单独设置文件夹权限，不要分享 OAuth JSON、令牌或 rclone.conf。
+
 | 功能 | 统一入口 |
 | --- | --- |
 | 主机、文件与任务 | `python scripts/yun.py machine --help` |

@@ -117,6 +117,7 @@
     "tests/test_yun_quick.py",
     "tests/test_yun_pool_placement.py",
     "tests/test_yun_pool_packing.py",
-    "assets/yun-quick-submit.png"
+    "assets/yun-quick-submit.png",
+    "assets/yun-overview.png"
   ]
 }

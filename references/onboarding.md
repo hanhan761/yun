@@ -1,5 +1,7 @@
 # 新服务器接入：一台服务器一个 PEM
 
+![Linux 首次接入、固定主机指纹与换机导入流程](../assets/yun-skill-flow.png)
+
 This branch is for Linux. For a native Windows OpenSSH target, use
 [windows.md](windows.md), including Windows key ACLs and `--platform windows`.
 

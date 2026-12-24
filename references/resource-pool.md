@@ -2,6 +2,8 @@
 
 ## PowerShell 快捷入口
 
+![一次提交多份清单，队列自动匹配执行机](../assets/yun-quick-submit.png)
+
 在项目目录运行 `yun submit a.json b.json`。可先用 `yun check a.json b.json` 离线验证格式、工作键和登记范围；它不检查远端环境、发布文件或历史工作键。示例 [queue-task.example.json](../assets/queue-task.example.json) 含占位摘要，不能原样提交。仅用于已经准备好的通用任务清单，不能代替项目生产者。
 
 - `yun receipt` 只读查询最近一次快捷提交。按最近的 .yun-pool.json 所在目录（否则当前目录）分开，在用户 ~/.config/yun/last-batch 只存批次号，不保存任务内容。并发提交保留各自返回的 ID，用 `yun receipt 批次号`，不依赖最近指针。

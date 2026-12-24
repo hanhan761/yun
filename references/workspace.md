@@ -1,5 +1,7 @@
 # 初始化文件夹
 
+![本机开发与远程工作区的分工](../assets/yun-workspace-hero.png)
+
 `yunctl.py init` 初始化的是控制端目标登记表。项目文件夹使用
 `scripts/yun_workspace.py init`，两者不同。
 

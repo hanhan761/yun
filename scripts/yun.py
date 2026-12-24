@@ -7,7 +7,7 @@ import runpy
 import subprocess
 import sys
 
-TOOLS = {"machine": "yunctl.py", "workspace": "yun_workspace.py",
+TOOLS = {"quick": "yun_quick.py", "ready": "yun_ready.py", "machine": "yunctl.py", "workspace": "yun_workspace.py",
          "notify": "endnote.py", "recover": "run_control.py", "drive": "yun_drive.py"}
 RUNTIME = Path.home() / ".config" / "yun" / "runtime.json"
 
@@ -26,7 +26,7 @@ def windows_runtime():
                 (directory / (name + ".exe")).is_file() for name in ("ssh", "ssh-keygen", "scp", "sftp")):
             raise ValueError("Verified OpenSSH tool directory is unavailable")
         updates["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")
-    if "EXE" not in os.environ.get("PATHEXT", "").upper():
+    if ".EXE" not in os.environ.get("PATHEXT", "").upper().split(";"):
         updates["PATHEXT"] = ".COM;.EXE;.BAT;.CMD;" + os.environ.get("PATHEXT", "")
     system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     updates["SystemDrive"] = settings.get("system_drive", os.environ.get("SystemDrive") or system_root.drive)
@@ -39,10 +39,22 @@ def windows_runtime():
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments or arguments[0] in {"-h", "--help"}:
-        print("yun.py {machine|workspace|notify|recover|drive} [arguments]")
-        print("Example: yun.py drive doctor")
+        print("Yun | 通用共享队列（已准备好的 JSON 清单）")
+        print("  yun submit a.json b.json  一次提交给 4090 自动调度")
+        print("  yun check a.json          仅检查，不提交")
+        print("  yun receipt [批次号]      查本项目最近提交或指定批次")
+        print("  yun status                查双机负载与排队原因")
+        print("已有项目台账或 Endnote 绑定：走原项目入口，不要双投。")
+        print("高级：yun {machine|workspace|notify|recover|drive|queue} ...")
         return 0
-    selected = TOOLS.get(arguments[0])
+    if arguments[0] in {"submit", "check", "receipt", "status"}:
+        arguments = ["quick", *arguments]
+    elif arguments[:2] == ["queue", "ready"]:
+        arguments = ["ready", *arguments[2:]]
+    elif arguments[0] == "queue":
+        # Preserve the existing yunctl dispatch path and remote adapter hashes.
+        arguments = (["fleet"] if arguments[1:] == ["fleet"] else ["machine", *arguments])
+    selected = "yun_pool_fleet.py" if arguments[0] == "fleet" else TOOLS.get(arguments[0])
     if selected is None:
         print("Unknown Yun capability", file=sys.stderr)
         return 2

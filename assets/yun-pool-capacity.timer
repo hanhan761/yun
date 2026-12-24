@@ -1,0 +1,10 @@
+[Unit]
+Description=Fill available Yun HQ capacity across projects and agents
+
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=6s
+AccuracySec=500ms
+
+[Install]
+WantedBy=timers.target

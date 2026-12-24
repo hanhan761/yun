@@ -1,0 +1,12 @@
+[Unit]
+Description=Deliver accepted Yun batches to the existing HQ admission adapter
+After=yun-fatigue-hq-server.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/state/yun-hq/fatigue-v2/yun-handoff
+ExecCondition=%h/.local/share/yun/tools/hq/0.27.0/hq --server-dir %h/.local/state/yun-hq/fatigue-v2 server info
+StandardOutput=null
+ExecStart=/usr/bin/python3 -B yun_handoff.py drain
+UMask=0077
+TimeoutStartSec=infinity

@@ -1,0 +1,10 @@
+[Unit]
+Description=Resume pending Yun intake independently of agent sessions
+
+[Timer]
+OnActiveSec=3s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

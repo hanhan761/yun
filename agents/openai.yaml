@@ -1,6 +1,6 @@
 interface:
   display_name: "云 · 计算、提醒与云盘"
-  short_description: "统一连接授权主机、跟踪实验与邮件提醒，并以不走梯子的线路归档云盘文件"
-  default_prompt: "使用 $yun 完成已授权目标上的实验操作、endnote 提醒与 Google Drive 归档；云盘线路未验证时停止，不回退代理。"
+  short_description: "统一提交计算、跨智能体自动并行调度、跟踪实验与邮件提醒，并以不走梯子的线路归档云盘文件"
+  default_prompt: "共享池计算优先用 queue enqueue 一次交接独立任务和依赖，保存批次回执，交给 Yun 自动选机补位，不逐项等结果。使用 $yun 完成已授权目标上的实验操作、endnote 提醒与 Google Drive 归档；云盘线路未验证时停止，不回退代理。"
 policy:
   allow_implicit_invocation: true

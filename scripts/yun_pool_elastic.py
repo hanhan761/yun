@@ -1,0 +1,353 @@
+"""Yun HQ capacity extension. Never submits, cancels or rewrites a job."""
+import argparse, ast, hashlib, json, os, pathlib, subprocess, time
+from pathlib import Path
+
+def tag(target):
+    return 'yun/host/cpu/'+hashlib.sha256(target.encode()).hexdigest()[:16]
+
+def demand(req):
+    if req.get('n_nodes') or req.get('min_time'):
+        return None
+    vals={r['resource']:r['request'].get('Compact') for r in req['resources']}
+    if not all(type(v) is int and v>0 and v%10000==0 for v in vals.values()):
+        return None
+    return {k:v//10000 for k,v in vals.items()}
+
+
+def improve_pack(rows, cores, memory, overhead):
+    """Keep first fit unless a bounded 1-for-2 exchange strictly improves it."""
+    chosen=[]
+    spare=[]
+    for i,(_,n,ram) in enumerate(rows):
+        if n<=cores and ram+overhead<=memory:
+            chosen.append(i)
+            cores-=n
+            memory-=ram+overhead
+        else:
+            spare.append(i)
+    baseline=set(chosen)
+    if not chosen or len(spare)<2:
+        return baseline,False
+    # Only change unlaunched proposals. Keep priority, prefer scarce targets,
+    # and require at least one older HQ job to avoid a stream of newcomers
+    # displacing a large request. Bound work even on very long queues.
+    attempts=0
+    for i in reversed(chosen):
+        t,n,ram=rows[i]
+        for pos,j in enumerate(spare[:-1]):
+            a,x,m=rows[j]
+            for k in spare[pos+1:pos+65]:
+                attempts+=1
+                if attempts>4096:
+                    return baseline,False
+                b,y,h=rows[k]
+                if not n<=x+y<=cores+n or m+h+overhead>memory+ram:
+                    continue
+                if min(a['job'],b['job'])>=t['job']:
+                    continue
+                if not any(q.get('priority',0)>=t.get('priority',0)
+                           and len(q['requests'])<=len(t['requests']) for q in (a,b)):
+                    continue
+                return (baseline-{i})|{j,k},True
+    return baseline,False
+
+def plan(cfg, snapshot, free, mem, now):
+    if not 0 <= now-snapshot['observed_at'] <= cfg['max_age']:
+        return {'state':'stale'}
+    # Pack ready requests on already advertised resources first. A partially
+    # occupied worker may still fit several small tasks. Never debit a worker
+    # twice for alternative placements of the same task.
+    workers={w['id']:w for w in snapshot['workers']}
+    remaining={i:dict(w.get('capacity',{})) for i,w in workers.items()}
+    for i,w in workers.items():
+        if w['running'] and not remaining[i]:
+            remaining.pop(i)
+    def consume(t,ids):
+        fits=[]
+        for i in ids:
+            if i not in remaining:
+                continue
+            cap=remaining[i]
+            if not cap:  # legacy snapshots: at most one per idle worker
+                del remaining[i]
+                return True
+            for req in t['requests']:
+                d=demand(req)
+                if d and all(cap.get(k,0)>=v for k,v in d.items()):
+                    fits.append((cap.get('cpus',0)-d.get('cpus',0),
+                                 cap.get('mem',0)-d.get('mem',0),i,d))
+        if not fits:
+            return False
+        _,_,i,d=min(fits,key=lambda x:x[:3])
+        for k,v in d.items():
+            remaining[i][k]-=v
+        return True
+    for t in snapshot['tasks']:
+        if t['state']=='running' and 'worker' in t and not consume(t,[t['worker']]):
+            remaining.pop(t['worker'],None)
+    rows=[]
+    proposals=[]
+    blocked=[]
+    host=tag(cfg['target'])
+    ready=[t for t in snapshot['tasks'] if t['state']=='waiting' and t.get('ready',True)]
+    for t in sorted(ready,key=lambda t:(-t.get('priority',0),len(t['requests']))):
+        if consume(t,t['eligible_workers']):
+            continue
+        # Shared workers are still constrained by the exact local CPU
+        # class/target tag below. Never infer eligibility from a job name.
+        if t['gpus'] or (not cfg.get('shared_pool') and not t['name'].startswith(cfg['prefix'])):
+            continue
+        tags=[host]
+        if cfg.get('legacy_cpu') and cfg.get('shared_pool'):
+            tags.append(host.replace('/cpu/','/'))
+        options=[d for d in map(demand,t['requests']) if d and any(
+            set(d)=={key,'cpus','mem'} and d[key]==1 for key in tags)]
+        if len(options)!=1:
+            continue
+        count,ram=options[0]['cpus'],options[0]['mem']
+        rows.append((t,count,ram))
+    selected,changed=improve_pack(rows,len(free),mem,cfg['overhead_mib'])
+    for i,(t,count,ram) in enumerate(rows):
+        if i not in selected:
+            continue
+        cpus=sorted(free)[:count]
+        free=free.difference(cpus)
+        mem-=ram+cfg['overhead_mib']
+        proposals.append(dict(job=t['job'],task=t['task'],cpus=cpus,ram=ram))
+    for i,(t,count,ram) in enumerate(rows):
+        if i not in selected:
+            blocked.append(dict(job=t['job'],task=t['task'],cpus=count,mem_mib=ram,
+                missing_threads=max(0,count-len(free)),
+                missing_mib=max(0,ram+cfg['overhead_mib']-mem)))
+    return dict(state='ready' if proposals else 'no_unserved_fit',slots=proposals,blocked=blocked,
+                packing_gain=int(changed))
+
+def physical(cpu):
+    spec=Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list').read_text()
+    return min(int(group.split('-')[0]) for group in spec.strip().split(','))
+
+def distinct_cores(free,active,identity=physical):
+    taken={identity(cpu) for w in active for cpu in w['cores']}
+    selected=set()
+    for cpu in sorted(free):
+        core=identity(cpu)
+        if core not in taken:
+            selected.add(cpu)
+            taken.add(core)
+    return selected
+
+def high_water(root,active):
+    """Worker lifetime peaks by slot shape, not attributable to a single task."""
+    path=root/'slot-peaks.json'
+    peaks=json.loads(path.read_bytes()) if path.exists() else {}
+    for w in active:
+        if w['gpu']:continue
+        try:
+            proc=Path('/proc')/str(w['pid'])
+            line=next(s[3:] for s in (proc/'cgroup').read_text().splitlines() if s.startswith('0::/'))
+            group=Path('/sys/fs/cgroup')/line.lstrip('/')
+            if not group.name.startswith('yun-elastic-worker-') or '..' in group.parts:continue
+            peak=(int((group/'memory.peak').read_text())+1048575)//1048576
+            key=f"{len(w['cores'])}:{w['ram']}"
+            if peak>peaks.get(key,0):
+                peaks.pop(key,None)
+                peaks[key]=peak
+        except (OSError,StopIteration,ValueError):continue
+    peaks=dict(list(peaks.items())[-128:])
+    data=json.dumps(peaks).encode()
+    if not path.exists() or path.read_bytes()!=data:
+        tmp=path.with_suffix('.tmp');tmp.write_bytes(data);tmp.replace(path)
+    return peaks
+
+def pad_spare(slots,peaks,mem,overhead):
+    # Do not displace another planned task or inflate the RAM advertised to HQ.
+    spare=max(0,mem-sum(s['ram']+overhead for s in slots))
+    for slot in slots:
+        ram=slot['ram']
+        peak=peaks.get(f"{len(slot['cpus'])}:{ram}",0)
+        pad=min(spare,ram//8,max(0,(peak*11+9)//10-ram-overhead))
+        slot['padding_mib']=pad
+        spare-=pad
+
+def committed_growth(limit,group):
+    # MemAvailable already excludes resident anonymous pages. File cache
+    # is reclaimable; crediting memory.current would count it twice.
+    try:
+        stats=dict(line.split() for line in (group/'memory.stat').read_text().splitlines())
+        anon=int(stats['anon'])//1048576
+        return limit-anon if 0<=anon<=limit else limit
+    except (KeyError,ValueError,OSError):
+        return limit
+
+def inventory(cfg):
+    free=set(cfg['cores']) & os.sched_getaffinity(0)
+    growth=0
+    budget=cfg['cpu_pool_mib']
+    active=[]
+    for f in Path('/proc').glob('[0-9]*/comm'):
+        try:
+            if f.read_text().strip()!='hq':continue
+            args=(f.parent/'cmdline').read_bytes().decode().split(chr(0))
+            if not ('worker' in args and 'start' in args):continue
+            spec,=[s.split('=',1)[1] for s in args if s.startswith('--cpus=')]
+            ids=set(i for group in ast.literal_eval(spec) for i in group)
+            ram,=[int(s.split('(')[1].split(')')[0]) for s in args if s.startswith('--resource=mem=sum(')]
+            free-=ids
+            gpu=any(s.startswith('--resource=gpus/') for s in args)
+            if not gpu:
+                budget-=ram
+                if cfg.get('lease_root') and any(s.startswith('--idle-timeout=') for s in args):
+                    charged=ram+cfg['overhead_mib']
+                    extra=None
+                    try:
+                        line=next(s[3:] for s in (f.parent/'cgroup').read_text().splitlines() if s.startswith('0::/'))
+                        group=Path('/sys/fs/cgroup')/line.lstrip('/')
+                        if group.name.startswith('yun-elastic-worker-') and '..' not in group.parts:
+                            charged=max(charged,(int((group/'memory.max').read_text())+1048575)//1048576)
+                            if cfg.get('idle_reserve_mib') and ram>=32768:
+                                extra=committed_growth(charged,group)
+                    except (OSError,StopIteration,ValueError):
+                        charged+=ram//8
+                    budget-=charged-ram
+                    if cfg.get('idle_reserve_mib') and ram>=32768:
+                        growth+=charged if extra is None else extra
+            active.append(dict(pid=int(f.parent.name),cores=sorted(ids),ram=ram,gpu=gpu))
+        except FileNotFoundError:continue
+    avail=int(next(s.split()[1] for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemAvailable:')))//1024
+    if cfg.get('lease_root'):
+        free=distinct_cores(free,active)
+    return free,min(budget,max(0,avail-cfg['reserve_mib']-growth)),active,avail
+
+def quiet_host():
+    # Fail closed on missing telemetry or any recent memory stall.
+    try:
+        rows={r[0]:dict(v.split('=') for v in r[1:]) for r in
+              map(str.split,Path('/proc/pressure/memory').read_text().splitlines())}
+        if any(float(rows[k][a])!=0 for k in ('some','full') for a in ('avg10','avg60')):
+            return False
+        def query(q):
+            return subprocess.check_output(['nvidia-smi','--query-'+q,'--format=csv,noheader,nounits'],
+                timeout=3,text=True,stderr=subprocess.DEVNULL).strip()
+        return not query('compute-apps=pid') and 0<=int(query('gpu=utilization.gpu'))<=5
+    except (KeyError,ValueError,IndexError,OSError,subprocess.SubprocessError):
+        return False
+
+def idle_reserve(cfg,snap,active,result,avail):
+    if not (cfg.get('idle_reserve_mib')==18432 and cfg.get('target')=='workstation'
+            and cfg.get('hostname')=='ps' and cfg.get('reserve_mib')==20480
+            and cfg.get('overhead_mib')==512 and cfg.get('cpu_pool_mib',0)>=33280
+            and len(active)==1 and active[0]['gpu'] and active[0]['ram']==16384
+            and not result.get('slots')
+            and avail>=18432+33280 and any(b['mem_mib']==32768 and not b['missing_threads']
+                for b in result.get('blocked',[]))):
+        return False
+    # Jobs explicitly restricted to the other GPU cannot consume this reserve.
+    def remote_only(t):
+        other=tag('linux-new').replace('/cpu/','/gpu/')
+        return all(isinstance(req,dict) and any(r.get('resource')==other for r in req.get('resources',[]))
+                   for req in t['requests'])
+    gpu_tasks=[t for t in snap['tasks'] if t.get('gpus',1)]
+    if (any(not t.get('requests') for t in snap['tasks'])
+            or sum(t.get('state')=='waiting' for t in gpu_tasks)!=snap.get('gpu_waiting')
+            or any(not remote_only(t) for t in gpu_tasks)):
+        return False
+    return quiet_host()
+
+def tick(path,apply,shared_pool=False):
+    import fcntl, socket, yun_pool_watch as watch, yun_pool_worker as worker
+    cfg=json.loads(path.read_bytes())
+    cfg['shared_pool']=shared_pool
+    if socket.gethostname()!=cfg['hostname'] or not cfg['cores'] or not (shared_pool or cfg.get('prefix')):
+        raise ValueError('wrong host or missing CPU allocation scope')
+    if hashlib.sha256(Path(cfg['hq']).read_bytes()).hexdigest()!=cfg['sha256']:
+        raise ValueError('HQ digest mismatch')
+    root=path.parent
+    with (root/'allocation.lock').open('a') as lock:
+        # Timers sharing the allocation lock can fire on the same second.
+        # Always resample capacity and HQ after acquisition, never steal a lock.
+        deadline=time.monotonic()+8.
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not apply or time.monotonic()>=deadline:raise
+                time.sleep(.2)
+        # A cached empty queue must never veto a new burst of work.
+        live=shared_pool and apply
+        snap=watch.collect(dict(cfg,active_only=True)) if live else json.loads(Path(cfg['snapshot']).read_bytes())
+        free,mem,active,avail=inventory(cfg)
+        now=time.time()
+        result=plan(cfg,snap,free,mem,now)
+        if live and idle_reserve(cfg,snap,active,result,avail):
+            # Re-sample after telemetry. Never borrow for a second worker,
+            # a smaller task, or an unknown scheduling class.
+            alt=dict(cfg,reserve_mib=cfg['idle_reserve_mib'])
+            cores,budget,current,available=inventory(alt)
+            candidate=plan(alt,snap,cores,budget,time.time())
+            if current==active and [s['ram'] for s in candidate.get('slots',[])]==[32768]:
+                cfg,free,mem,avail,result=alt,cores,budget,available,candidate
+                result['reserve_mode']='idle_gpu_low_pressure'
+        if result.get('slots') and apply and not live:
+            # Only act on fresh coordinator evidence; each added worker returns to HQ.
+            snap=watch.collect(cfg)
+            free,mem,active,avail=inventory(cfg)
+            result=plan(cfg,snap,free,mem,time.time())
+        if live:
+            result['source']='hq_live'
+            result['observed_at']=snap['observed_at']
+            tmp=root/'live-queue.tmp'
+            tmp.write_text(json.dumps(snap));tmp.replace(root/'live-queue.json')
+        if live and 'cpu_pool_mib' in cfg and 'reserve_mib' in cfg:
+            result['capacity_reason']=dict(pool_mib=cfg['cpu_pool_mib'],reserve_mib=cfg['reserve_mib'],
+                advertised_cpu_mib=sum(w['ram'] for w in active if not w['gpu']),
+                available_after_reserve_mib=avail-cfg['reserve_mib'],
+                blocked_count=len(result.get('blocked',[])))
+        result.update(scope='shared_pool' if shared_pool else cfg['prefix'],at=now,host=cfg['hostname'],waiting=snap['waiting'],running=snap['running'],
+                      gpu_waiting=snap['gpu_waiting'],active=active,free_mib=avail,addable_mib=mem,
+                      free_cores=sorted(free),launched=[])
+        if live and cfg.get('lease_root'):
+            try:
+                peaks=high_water(root,active)
+                pad_spare(result.get('slots',[]),peaks,mem,cfg['overhead_mib'])
+                result['slot_peaks_mib']=peaks
+            except (OSError,ValueError,TypeError,AttributeError):
+                result['history_unavailable']=True
+        # One locked inventory, disjoint CPU sets and cumulative RAM budget.
+        for slot in result.get('slots',[]) if apply else ():
+            ids=','.join(map(str,slot['cpus']))
+            folder=root/('worker-'+str(time.time_ns()))
+            folder.mkdir(mode=0o700)
+            args=['--detect-resources=none','--cpus=[['+ids+']]','--resource=mem=sum('+str(slot['ram'])+')',
+                  '--resource='+tag(cfg['target'])+'=sum(1000000)','--idle-timeout=30s' if live else '--idle-timeout=120s']
+            if live and cfg.get('legacy_cpu'):
+                args.append('--resource='+tag(cfg['target']).replace('/cpu/','/')+'=sum(1000000)')
+            cmd=worker.command(dict(cfg,worker_args=args,gpu=False,work_dir=str(folder)))
+            if cfg.get('lease_root'):
+                leases=Path(cfg['lease_root'])
+                leases.mkdir(parents=True,exist_ok=True)
+                for core in sorted({physical(cpu) for cpu in slot['cpus']}):
+                    cmd=['/usr/bin/flock','-n',str(leases/f'physical-core-{core}.lock'),*cmd]
+            unit='yun-elastic-'+folder.name
+            try:
+                subprocess.run(['systemd-run','--user','--quiet','--collect','--unit='+unit,
+                            '--property=MemorySwapMax=0','--property=MemoryMax='+str(slot['ram']+cfg['overhead_mib']+slot.get('padding_mib',0))+'M',
+                            '--property=AllowedCPUs='+ids.replace(',',' '),'/usr/bin/taskset','-c',ids,*cmd],check=True,timeout=15)
+            except (OSError,subprocess.SubprocessError) as exc:
+                # Preserve uncertain unit ownership, never reuse its cores here.
+                result.setdefault('launch_errors',[]).append(dict(slot,unit=unit,error=type(exc).__name__))
+                result['state']='launch_error'
+                continue
+            result['launched'].append(dict(slot,unit=unit))
+            (folder/'allocation.json').write_text(json.dumps(dict(result,slots=[slot],launched=result['launched'][-1:])))
+        if apply:
+            tmp=root/'latest.tmp'
+            tmp.write_text(json.dumps(result));tmp.replace(root/'latest.json')
+        return result
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('config',type=Path);p.add_argument('--apply',action='store_true')
+    p.add_argument('--shared-pool',action='store_true',help='serve all protected CPU placements on the registered HQ pool')
+    a=p.parse_args()
+    print(json.dumps(tick(a.config.resolve(),a.apply,a.shared_pool)))

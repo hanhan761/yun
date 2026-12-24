@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "name": "research-batch",
+  "tasks": [
+    {
+      "id": "case-cpu",
+      "cpus": 4,
+      "mem_mib": 8192,
+      "gpus": 0,
+      "priority": 10,
+      "placements": [
+        {
+          "target": "linux-new",
+          "cwd": "/srv/yun/releases/example",
+          "argv": [
+            "/usr/bin/python3",
+            "/srv/yun/releases/example/main.py"
+          ],
+          "output_root": "/srv/yun/runs/example",
+          "release_manifest": "/srv/yun/releases/example/release.json",
+          "release_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "target": "workstation",
+          "cwd": "/srv/yun/releases/example",
+          "argv": [
+            "/usr/bin/python3",
+            "/srv/yun/releases/example/main.py"
+          ],
+          "output_root": "/srv/yun/runs/example",
+          "release_manifest": "/srv/yun/releases/example/release.json",
+          "release_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "work_key": "example/case-cpu/release-v1",
+      "completion": {
+        "kind": "verification",
+        "path": "result.json",
+        "field": "verified",
+        "equals": true
+      }
+    }
+  ]
+}

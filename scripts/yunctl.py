@@ -1144,7 +1144,27 @@ def cmd_download(args: argparse.Namespace) -> int:
     ).returncode
 
 
+def managed_compute_pool(target_name):
+    """A registered shared pool owns compute admission across agent workspaces."""
+    registration = pathlib.Path.home() / ".config/yun/managed-pools.json"
+    if registration.exists():
+        data = json.loads(registration.read_text(encoding="utf-8-sig"))
+        if data.get("schema_version") != 1 or not isinstance(data.get("targets"), dict):
+            raise YunError("invalid managed pool registration; refuse unmanaged compute")
+        if target_name in data["targets"]:
+            return data["targets"][target_name]
+    for parent in (pathlib.Path.cwd(), *pathlib.Path.cwd().parents):
+        marker = parent / ".yun-pool.json"
+        if marker.exists():
+            data = json.loads(marker.read_text(encoding="utf-8-sig"))
+            if target_name in data.get("allowed_targets", []):
+                return str(pathlib.Path(data["client_config"]).expanduser())
+    return None
+
 def cmd_submit(args: argparse.Namespace) -> int:
+    pool = managed_compute_pool(args.target)
+    if pool and not getattr(args, "maintenance_reason", None):
+        raise YunError("managed compute must use queue dispatch --pool " + str(pool) + "; use --maintenance-reason only for non-compute infrastructure maintenance")
     target = verify_target(args.target)
     require_role(target, "compute")
     require_protected_confirmation(args.target, target, args.confirm_target)
@@ -1339,6 +1359,13 @@ def add_protected_confirmation(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--confirm-target")
 
 
+def cmd_queue(args: argparse.Namespace) -> int:
+    if args.dry_run and args.queue_args[:1] not in (["compile"], ["worker-args"]):
+        raise YunError("queue --dry-run supports compile or worker-args; no remote operation was started")
+    from yun_queue import main as queue_main
+    return queue_main(args.queue_args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="云：self-describing PEM SSH control and durable remote jobs"
@@ -1347,6 +1374,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="print external actions without running them"
     )
     subparsers = parser.add_subparsers(dest="command_name", required=True)
+    queue = subparsers.add_parser("queue", help="unified multi-worker HyperQueue adapter")
+    queue.add_argument("queue_args", nargs=argparse.REMAINDER)
+    queue.set_defaults(func=cmd_queue)
 
     initialize = subparsers.add_parser("init", help="create the user-local registry")
     initialize.set_defaults(func=cmd_init)
@@ -1441,6 +1471,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit = subparsers.add_parser("submit", help="submit a durable tmux compute job")
     submit.add_argument("target")
     submit.add_argument("script")
+    submit.add_argument("--maintenance-reason", help="explicit non-compute maintenance exception for a managed target")
     submit.add_argument("--name")
     add_protected_confirmation(submit)
     submit.set_defaults(func=cmd_submit)
@@ -1484,6 +1515,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "queue":
+        from yun_queue import main as queue_main
+        return queue_main(arguments[1:])
     try:
         args = build_parser().parse_args(argv)
         return int(args.func(args))

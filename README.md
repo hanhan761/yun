@@ -1,6 +1,22 @@
 # 云：计算 · 提醒 · 云盘
 
+![Yun 一键提交，自动调度：一次提交两份清单，队列分配到两台执行机并返回回执](assets/yun-quick-submit.png)
+
 一个统一 Codex Skill：Yun 管已授权主机与计算，Endnote 管真实状态与邮件提醒，Google Drive 管实验产物归档。
+
+## PowerShell 快速上手
+
+先将技能放在 ~/.codex/skills/yun，配置已授权的共享池，把 scripts/yun.ps1 复制到 PATH 中的用户命令目录（例如已加入 PATH 的 ~/bin），确保 python.exe 可用。也可用 Python 加技能 scripts/yun.py 的绝对路径替代 yun。
+
+在项目目录执行，输入 `yun` 可随时查看帮助。适用于已经准备好的共享池清单：
+
+~~~powershell
+yun submit a.json b.json   # 也可只写一个文件
+yun receipt                # 查本项目最近一次快捷提交
+yun status                 # 看双机运行数和等待原因
+~~~
+
+只做本地检查用 `yun check a.json`。已接管不等于已完成；并发提交按各自批次号查询。项目已有台账或 Endnote 绑定时用项目原入口，不要双投。安装、清单示例及高级用法见[共享队列](references/resource-pool.md)。
 
 **只需要 Google 云盘归档？** 使用 [Yun Drive 独立版](https://github.com/hanhan761/yun/tree/yun-drive)（[下载 ZIP](https://github.com/hanhan761/yun/archive/refs/heads/yun-drive.zip)）。解压后将含 SKILL.md 的文件夹改名为 `yun-drive`，放入 `~/.codex/skills/`。独立版不包含服务器管理、调度和账号配置；接收人用自己的 Google 账号授权，无需提供 SSH 密钥。共享数据请单独设置文件夹权限，不要分享 OAuth JSON、令牌或 rclone.conf。
 

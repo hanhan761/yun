@@ -1,0 +1,9 @@
+[Unit]
+Description=Yun shared HQ capacity planner for admitted CPU placements
+After=yun-pool-coordination.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/state/yun-hq/jaxfem-elastic-84
+ExecStart=/usr/bin/python3 -B yun_pool_elastic.py pool.json --shared-pool --apply
+UMask=0077

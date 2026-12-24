@@ -1,0 +1,9 @@
+[Unit]
+Description=Wake the existing Yun intake when a batch arrives
+
+[Path]
+PathChanged=%h/.local/state/yun-hq/fatigue-v2/yun-handoff/pending
+Unit=yun-handoff.service
+
+[Install]
+WantedBy=default.target

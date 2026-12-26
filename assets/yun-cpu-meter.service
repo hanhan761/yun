@@ -1,0 +1,7 @@
+[Unit]
+Description=Yun CPU worker accounting
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/state/yun-hq/jaxfem-elastic-84
+ExecStart=/usr/bin/python3 -B yun_cpu_meter.py
+UMask=0077

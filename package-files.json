@@ -2,6 +2,12 @@
   "version": 1,
   "description": "Explicit skill-source package; runtime leftovers are excluded, not deleted.",
   "files": [
+    "scripts/yun_exclusive.py",
+    "tests/test_yun_exclusive.py",
+    "scripts/yun_cpu_meter.py",
+    "assets/yun-cpu-meter.service",
+    "assets/yun-cpu-meter.timer",
+    "tests/test_yun_throughput.py",
     "scripts/yun_sizing.py",
     "scripts/yun_route.py",
     "tests/test_yun_route.py",

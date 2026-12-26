@@ -390,6 +390,10 @@ def status(raw,detail=False):
         print(f"{label}  CPU {s['cpu_busy_percent']}%  GPU {s['gpu'].split(',')[0]}%  "
               f"运行 {cpu['running']+gpu['running']}  CPU 候选 {ready}  "
               + '，'.join(reasons))
+        proof=s.get('cpu_pool_30m')
+        if proof:
+            verdict='达标' if proof['passed'] else '采集中' if proof['seconds']<1710 else '未达标'
+            print(f"  CPU池 30m {proof['busy']}% / 目标 {proof['goal']}% · {proof['cores']}核 · {proof['seconds']}/1800秒 · {verdict}")
         usage=s.get('usage') or {}
         window=usage.get('5m') or {}
         if window.get('seconds',0)>=270:

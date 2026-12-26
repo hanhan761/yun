@@ -1,0 +1,8 @@
+[Unit]
+Description=Sample CPU worker usage independently
+[Timer]
+OnActiveSec=1
+OnUnitActiveSec=6
+AccuracySec=1
+[Install]
+WantedBy=timers.target

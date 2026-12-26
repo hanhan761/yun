@@ -85,10 +85,20 @@ def micro_budget(root,cfg,active):
              for l in Path('/proc/pressure/memory').read_text().splitlines()}
         if any(float(psi[k][a])!=0 for k in ('some','full') for a in ('avg10','avg60')):
             return 512
-        return calibrated(row['extra_mib'])
+        cost=calibrated(row['extra_mib'])
+        if row.get('widths')==[1,2,4] and row['samples']>=60:
+            return WideCost(cost)
+        return cost
     except (OSError,KeyError,TypeError,ValueError,IndexError):
         return 512
 
+
+class WideCost(int):
+    """A profile measured on this boot for all supported worker widths."""
+
+def overhead_for(n,ram,default,micro):
+    wide=isinstance(micro,WideCost) and n in (1,2,4) and ram<=2048
+    return int(micro) if ram>0 and (wide or n==1 and ram<=1024) else default
 
 def pack_costs(rows,cores,memory,default,micro):
     # Compare against unchanged packing. Never trade away a baseline slot.
@@ -96,7 +106,7 @@ def pack_costs(rows,cores,memory,default,micro):
     costs=[default]*len(rows)
     if micro>=default:
         return chosen,costs,gain
-    reduced=[micro if n==1 and 0<ram<=1024 else default for _,n,ram in rows]
+    reduced=[overhead_for(n,ram,default,micro) for _,n,ram in rows]
     free=cores-sum(rows[i][1] for i in chosen)
     spare=memory-sum(rows[i][2]+reduced[i] for i in chosen)
     added=[]
@@ -125,7 +135,9 @@ def throughput_pack(rows, cores, memory, default, micro, dense=False):
     def priority(i):
         return rows[i][0].get('priority',0)
     def score(ids):
-        return len(ids),sum(rows[i][1] for i in ids),-sum(rows[i][2]+costs[i] for i in ids)
+        busy=sum(rows[i][1] for i in ids)
+        space=-sum(rows[i][2]+costs[i] for i in ids)
+        return (busy,len(ids),space) if dense else (len(ids),busy,space)
     # Keep P1 and previous yields. Never pay for extra slots by dropping a
     # priority tier or using fewer CPU threads. Costs stay tied to each row.
     fixed={i for i in base if rows[i][0].get('yielded') or priority(i)>=10000}
@@ -141,15 +153,15 @@ def throughput_pack(rows, cores, memory, default, micro, dense=False):
                 pick.add(i)
         if len(pick)==len(base):
             # A tie on the compute host must buy more cores without more RAM.
-            if not dense or score(pick)[1]<=score(base)[1] or score(pick)[2]<score(base)[2]:
+            if not dense or score(pick)[0]<=score(base)[0] or score(pick)[2]<score(base)[2]:
                 continue
             if any(len(rows[i][0]['requests'])==1 for i in base-pick):
                 continue
-        if score(pick)[1]<score(base)[1] or score(pick)<=score(best):
+        if (not dense and score(pick)[1]<score(base)[1]) or score(pick)<=score(best):
             continue
         removed=sorted(map(priority,base-pick),reverse=True)
         added=sorted(map(priority,pick-base),reverse=True)
-        if any(a<b for a,b in zip(added,removed)):
+        if any(a<b for a,b in zip(added,removed)) or (len(added)<len(removed) and min(added or [-1])<max(removed)):
             continue
         best=pick
     return best,costs,int(gain)+len(best)-len(base),base-best
@@ -246,6 +258,7 @@ def plan(cfg, snapshot, free, mem, now):
     for t in snapshot['tasks']:
         if t['state']=='running' and 'worker' in t and not consume(t,[t['worker']]):
             remaining.pop(t['worker'],None)
+    retry=None
     rows=[]
     proposals=[]
     blocked=[]
@@ -253,8 +266,14 @@ def plan(cfg, snapshot, free, mem, now):
     ready=[t for t in snapshot['tasks'] if t['state']=='waiting' and t.get('ready',True)]
     for t in sorted(ready,key=lambda t:(-t.get('priority',0),not t.get('yielded'),len(t['requests']),
             int(t.get('ready_since',0)//60),preferred_order(t,cfg['target']) if cfg.get('_spread') else 0,t['job'])):
-        if consume(t,t['eligible_workers']):
-            continue
+        covered=consume(t,t['eligible_workers'])
+        if covered:
+            # A partial worker can appear to fit indefinitely while HQ cannot
+            # dispatch. Offer one extra *worker*, never another job.
+            if (not cfg.get('_allow_partial') or retry is not None or
+                    now-t.get('ready_since',now)<180 or
+                    any(not workers[i]['running'] for i in t['eligible_workers'] if i in workers)):
+                continue
         # Shared workers are still constrained by the exact local CPU
         # class/target tag below. Never infer eligibility from a job name.
         if t['gpus'] or (not cfg.get('shared_pool') and not t['name'].startswith(cfg['prefix'])):
@@ -269,7 +288,13 @@ def plan(cfg, snapshot, free, mem, now):
         count,ram=options[0]['cpus'],options[0]['mem']
         if '_reserve' in cfg and (t.get('priority',0)>=10000 or (ram>=8192 and now-t.get('ready_since',now)>=1800)):
             t=dict(t,_protect=True,yielded=True)
+        if covered:
+            if count<=len(free) and ram+cfg['overhead_mib']<=mem:
+                retry=(t,count,ram)
+            continue
         rows.append((t,count,ram))
+    if retry and not any(n<=len(free) and m+cfg['overhead_mib']<=mem for _,n,m in rows):
+        rows.append(retry)
     default=cfg['overhead_mib']
     micro=cfg.get('_micro',default)
     deferred=[]
@@ -298,7 +323,10 @@ def plan(cfg, snapshot, free, mem, now):
         if i not in selected:
             blocked.append(dict(job=t['job'],task=t['task'],cpus=count,mem_mib=ram,
                 missing_threads=max(0,count-len(free)),
-                missing_mib=max(0,ram+(micro if count==1 and ram<=1024 else default)-mem)))
+                missing_mib=max(0,ram+overhead_for(count,ram,default,micro)-mem)))
+    if retry and any(s['job']==retry[0]['job'] and s['task']==retry[0]['task'] for s in proposals):
+        for s in proposals:
+            if s['job']==retry[0]['job'] and s['task']==retry[0]['task']:s['partial_probe']=True
     if dense:localize_slots(proposals,original_free)
     return dict(state='ready' if proposals else 'no_unserved_fit',slots=proposals,blocked=blocked,
                 packing_gain=int(changed),deferred=deferred,protected=protected)
@@ -723,6 +751,9 @@ def tick(path,apply,shared_pool=False):
                         t['ready_since']=ages.get(str(t['job'])+'/'+str(t['task']),snap['observed_at'])
                 cfg['_spread']=True
             except (OSError,ValueError,KeyError,TypeError,AttributeError):pass
+        marker=root/'partial-probe.at'
+        if live and cfg['target']=='linux-new' and cfg.get('_throughput') and not (root/'partial.disabled').exists():
+            cfg['_allow_partial']=not marker.exists() or now-marker.stat().st_mtime>=180
         base_mem=max(0,mem)
         if live:mem=burst_budget(root,cfg,active,avail,mem)
         result=plan(cfg,snap,free,mem,now)
@@ -803,6 +834,7 @@ def tick(path,apply,shared_pool=False):
                 result.update(state='external_guard',slots=[])
         # One locked inventory, disjoint CPU sets and cumulative RAM budget.
         for slot in result.get('slots',[]) if apply else ():
+            if slot.get('partial_probe'):marker.touch()
             ids=','.join(map(str,slot['cpus']))
             overhead=slot.get('overhead_mib',cfg['overhead_mib'])
             small=overhead<cfg['overhead_mib']

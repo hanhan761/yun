@@ -2,10 +2,15 @@
 """Observe every HQ job and migrate registered legacy workers only when fully idle.
 Never resubmit scientific work, stop active tasks, or alter task/solver budgets.
 """
+import contextvars
+_deadline=contextvars.ContextVar("deadline",default=None)
 import re,argparse,hashlib,json,os,pathlib,subprocess,time
 
 def run(argv):
- r=subprocess.run(argv,capture_output=True,text=True,timeout=12)
+ end=_deadline.get()
+ left=12 if end is None else min(12,end-time.monotonic())
+ if left<=0:raise subprocess.TimeoutExpired(argv,0)
+ r=subprocess.run(argv,capture_output=True,text=True,timeout=left)
  if r.returncode:raise RuntimeError('command failed: '+pathlib.Path(argv[0]).name)
  return r.stdout
 
@@ -54,11 +59,30 @@ def dependencies(cfg,job,states):
  return result
 
 def collect(cfg):
+ token=_deadline.set(time.monotonic()+10) if cfg.get('active_only') else None
+ try:return _collect(cfg)
+ finally:
+  if token is not None:_deadline.reset(token)
+
+def _collect(cfg):
+ started=time.time()
  workers=[w for w in hq(cfg,['worker','list']) if w.get('ended') is None];jobs=hq(cfg,['job','list'] if cfg.get('active_only') else ['job','list','--all']);tasks=[]
- for job in jobs:
-  if not (job['task_stats']['waiting'] or job['task_stats']['running']):continue
-  details=hq(cfg,['job','info',str(job['id'])])[0]
-  states=hq(cfg,['task','list',str(job['id'])])[str(job['id'])]
+ active=[j for j in jobs if j['task_stats']['waiting'] or j['task_stats']['running']]
+ info={};rows={}
+ for start in range(0,len(active),48):
+  ids=[j['id'] for j in active[start:start+48]]
+  selector=','.join(map(str,ids))
+  block=hq(cfg,['job','info',selector])
+  by_id={j['info']['id']:j for j in block}
+  states=hq(cfg,['task','list',selector])
+  if len(block)!=len(ids) or set(by_id)!=set(ids) or set(states)!=set(map(str,ids)):
+   raise RuntimeError('incomplete HQ snapshot')
+  info.update(by_id);rows.update(states)
+ for job in active:
+  details=info[job['id']]
+  states=rows[str(job['id'])]
+  if len(states)!=details['info']['task_count'] or len({t['id'] for t in states})!=len(states):
+   raise RuntimeError('HQ task set changed')
   definitions=task_definitions(details['submits'],states)
   edges=dependencies(cfg,job['id'],states)
   finished={t['id'] for t in states if t['state']=='finished'}
@@ -70,11 +94,12 @@ def collect(cfg):
    deps=edges.get(task['id'])
    ready=task['state']=='waiting' and deps is not None and finished.issuperset(deps)
    tasks.append(dict(ready=ready,dependencies=deps,priority=(definition or {}).get('priority',0),job=job['id'],task=task['id'],name=job['name'],state=task['state'],worker=task.get('worker'),gpus=int(gpu),eligible_workers=candidates,requests=requests))
+ if _deadline.get() is not None and time.monotonic()>_deadline.get():raise RuntimeError("HQ snapshot deadline")
  summary=[]
  for w in workers:
   offered=resources(w);assigned=[t for t in tasks if t.get('worker')==w['id']];backlog=[t for t in tasks if t['state']=='waiting' and w['id'] in t['eligible_workers']]
   summary.append(dict(capacity={k:v//10000 for k,v in offered.items()},ready_waiting=sum(t['ready'] for t in backlog),id=w['id'],hostname=w['configuration']['hostname'],gpu=bool(offered.get('gpus/nvidia')),running=len(assigned),eligible_waiting=len(backlog),gpu_waiting=sum(t['gpus'] for t in backlog),state='assigned' if assigned else 'eligible_backlog' if backlog else 'idle_no_matching_backlog'))
- return dict(ready_waiting=sum(t['ready'] for t in tasks),ready_gpu_waiting=sum(t['ready'] and t['gpus'] for t in tasks),observed_at=time.time(),scope='all_jobs_in_shared_coordinator',waiting=sum(t['state']=='waiting' for t in tasks),gpu_waiting=sum(t['state']=='waiting' and t['gpus'] for t in tasks),running=sum(t['state']=='running' for t in tasks),workers=summary,tasks=tasks)
+ return dict(ready_waiting=sum(t['ready'] for t in tasks),ready_gpu_waiting=sum(t['ready'] and t['gpus'] for t in tasks),observed_at=started,scope='all_jobs_in_shared_coordinator',waiting=sum(t['state']=='waiting' for t in tasks),gpu_waiting=sum(t['state']=='waiting' and t['gpus'] for t in tasks),running=sum(t['state']=='running' for t in tasks),workers=summary,tasks=tasks)
 
 def migrate(cfg,snapshot):
  actions=[]

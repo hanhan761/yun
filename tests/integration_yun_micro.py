@@ -6,6 +6,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import yun_pool_elastic as elastic
 import yun_pool_watch as watch
 
+width=int(sys.argv[2]) if len(sys.argv)>2 else 1
+assert width in (1,2,4)
 pool=Path(sys.argv[1]).resolve()
 cfg=json.loads(pool.read_bytes())
 hq=cfg['hq']
@@ -36,7 +38,7 @@ placements=[dict(target=t,cwd=str(session),argv=[sys.executable,str(probe)],
                  output_root=str(session/'out'),release_manifest=str(release),
                  release_sha256=hashlib.sha256(release.read_bytes()).hexdigest())
             for t in ('sim-other',cfg['target'])]
-tasks=[dict(id='probe'+str(i),cpus=1,mem_mib=128,gpus=0,worker_class='cpu',
+tasks=[dict(id='probe'+str(i),cpus=width,mem_mib=96,gpus=0,worker_class='cpu',
             placements=[dict(p,argv=p['argv']+[str(i)]) for p in placements],deps=['probe'+str(i-1)] if i else []) for i in range(20)]
 manifest=session/'tasks.json'
 manifest.write_text(json.dumps(dict(schema_version=1,name='isolated-wave',tasks=tasks)))
@@ -61,12 +63,12 @@ with (session/'server.log').open('w') as log:
             record,=(session/'out'/task['id']).glob('*/probe.json')
             assert json.loads(record.with_name('execution.json').read_bytes())['exit_code']==0
             rows.append(json.loads(record.read_bytes()))
-        assert all(len(r[3])==1 for r in rows)
+        assert all(len(r[3])==width for r in rows)
         assert all(a[1]<=b[0] for a,b in zip(rows,rows[1:]))
         peak=max(r[2] for r in rows)
         extra=(peak+1048575)//1048576-64
         assert extra>0
-        print(json.dumps(dict(samples=len(rows),peak_bytes=peak,extra_mib=extra,session=str(session))))
+        print(json.dumps(dict(width=width,samples=len(rows),peak_bytes=peak,extra_mib=extra,session=str(session))))
     finally:
         if proc.poll() is None:
             subprocess.run(base+['server','stop'],capture_output=True,timeout=5)

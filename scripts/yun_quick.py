@@ -405,6 +405,12 @@ def status(raw,detail=False):
                 print(f"  {key:>3}  CPU {row['cpu']}%  GPU {g}  Yun {row['yun_cores']}核  覆盖 {row['seconds']}秒  GPU占槽 {row['gpu_reserved_s']}秒")
             if cap:
                 print(f"  CPU池 已计费 {cap.get('charged_cpu_mib','—')}/{cap['pool_mib']} MiB  可增 {s['addable_mib']} MiB  失联槽保留 {s.get('lost_retained_mib',s.get('lost_worker_mib','—'))} MiB")
+                if cap.get('guest'):
+                    reason={'solvers_clear':'检测到求解进程','sessions_clear':'有用户登录',
+                            'background_clear':'后台进程待核','leases_clear':'原生任务占用',
+                            'wake_link':'唤醒链待核','native_request':'原生任务待启动',
+                            'idle':'空闲观察'}.get(cap['guest'],'状态待核')
+                    print('  虚拟机  '+reason)
                 bal=cap.get('balance',{})
                 if bal:
                     phase=bal.get('mode')

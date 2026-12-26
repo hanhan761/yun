@@ -763,6 +763,12 @@ def tick(path,apply,shared_pool=False):
                 charged_cpu_mib=sum(w.get('charged_mib',w['ram']) for w in active if not w['gpu']),
                 reclaimed_mib=sum(w.get('reclaimed_mib',0) for w in active),
                 micro_overhead_mib=cfg['_micro'],blocked_count=len(result.get('blocked',[])))
+            if cfg['target']=='linux-new':
+                try:
+                    sample=json.loads((root/'vm-observed.json').read_bytes())
+                    if 0<=now-sample['at']<=180:
+                        result['capacity_reason']['guest']=sample['reason']
+                except (OSError,ValueError,KeyError,TypeError):pass
         if 'balance' in result:
             result['capacity_reason']['balance']=result['balance']
         result.update(scope='shared_pool' if shared_pool else cfg['prefix'],at=now,host=cfg['hostname'],waiting=snap['waiting'],running=snap['running'],

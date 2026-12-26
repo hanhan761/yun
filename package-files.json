@@ -2,6 +2,11 @@
   "version": 1,
   "description": "Explicit skill-source package; runtime leftovers are excluded, not deleted.",
   "files": [
+    "scripts/yun_sizing.py",
+    "scripts/yun_route.py",
+    "tests/test_yun_route.py",
+    "tests/test_yun_qualification.py",
+    "tests/test_yun_sizing.py",
     "scripts/yun_trim.py",
     "tests/test_yun_trim.py",
     "scripts/yun_usage.py",

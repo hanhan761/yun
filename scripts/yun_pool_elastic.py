@@ -403,6 +403,65 @@ def inventory(cfg):
         free=distinct_cores(free,active)
     return free,min(budget,max(0,avail-cfg['reserve_mib']-growth)),active,avail
 
+def burst_room(cfg, base, available, charged, growth, limit):
+    # This is an aggregate ceiling on all active CPU cgroups, NOT per tick.
+    if (cfg.get('target')!='linux-new' or cfg.get('cpu_pool_mib')!=94208
+            or cfg.get('reserve_mib')!=43008 or type(limit)!=int
+            or not 0<limit<=12288 or min(available,charged,growth)<0):
+        return max(0,base)
+    # Keep the entire system/GPU reserve plus non-donor CPU growth and
+    # another 2 GiB for drift. Never enlarge an ordinary placement's padding.
+    room=min(94208+limit-charged,available-43008-growth-2048)
+    return max(0,base,room)
+
+
+def burst_budget(root,cfg,active,avail,base):
+    base=max(0,base)
+    if cfg.get('target')!='linux-new' or not (root/'cpu-burst.json').is_file():
+        return base
+    def group(p):
+        line,=[s[3:] for s in (p/'cgroup').read_text().splitlines() if s.startswith('0::/')]
+        if '..' in Path(line).parts:raise ValueError()
+        return Path('/sys/fs/cgroup')/line.lstrip('/')
+    def ticks(p):return (p/'stat').read_text().rsplit(')',1)[1].split()[19]
+    try:
+        policy=json.loads((root/'cpu-burst.json').read_bytes())
+        if policy['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():return base
+        psi={l.split()[0]:dict(p.split('=') for p in l.split()[1:]) for l in
+             Path('/proc/pressure/memory').read_text().splitlines()}
+        if any(float(psi[k][a])!=0 for k in ('some','full') for a in ('avg10','avg60')):return base
+        state=Path.home()/'.local/state/yun-reconcile'
+        summary=json.loads((state/'summary.json').read_bytes())
+        if not 0<=time.time()-summary['at']<=180 or len(policy['leases'])!=2:return base
+        donors=set()
+        for item in policy['leases']:
+            if summary['states'][item['key']]!='lost_running':return base
+            runner=Path('/proc')/str(item['runner'])
+            solver=Path('/proc')/str(item['solver'])
+            g=group(runner)
+            if (g!=group(solver) or ticks(runner)!=item['runner_ticks'] or ticks(solver)!=item['solver_ticks']
+                    or (solver/'cwd').resolve().name!=item['attempt']
+                    or (g/'memory.max').read_text().strip()!=str(25088*1048576)
+                    or int((g/'memory.current').read_text())+int((g/'memory.swap.current').read_text())>3072*1048576
+                    or any(int(v) for k,v in map(str.split,(g/'memory.events').read_text().splitlines())
+                           if k in ('max','oom','oom_kill'))):return base
+            donors.add(g)
+        if len(donors)!=2:return base
+        growth=charged=0
+        for worker in active:
+            if worker['gpu']:continue
+            g=group(Path('/proc')/str(worker['pid']))
+            ram=worker['charged_mib']
+            if worker.get('micro_fault') or int((g/'memory.max').read_text())!=ram*1048576:return base
+            charged+=ram
+            if g in donors:donors.remove(g)
+            else:growth+=committed_growth(ram,g)
+        if donors:return base
+        return burst_room(cfg,base,avail,charged,growth,policy['limit_mib'])
+    except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):
+        return base
+
+
 def quiet_host():
     # Fail closed on missing telemetry or any recent memory stall.
     try:
@@ -479,6 +538,8 @@ def tick(path,apply,shared_pool=False):
                         t['ready_since']=ages.get(str(t['job'])+'/'+str(t['task']),snap['observed_at'])
                 cfg['_spread']=True
             except (OSError,ValueError,KeyError,TypeError,AttributeError):pass
+        base_mem=max(0,mem)
+        if live:mem=burst_budget(root,cfg,active,avail,mem)
         result=plan(cfg,snap,free,mem,now)
         if live and idle_reserve(cfg,snap,active,result,avail):
             # Re-sample after telemetry. Never borrow for a second worker,
@@ -489,6 +550,7 @@ def tick(path,apply,shared_pool=False):
             if current==active and [s['ram'] for s in candidate.get('slots',[])]==[32768]:
                 cfg,free,mem,avail,result=alt,cores,budget,available,candidate
                 result['reserve_mode']='idle_gpu_low_pressure'
+                base_mem=mem
         if result.get('slots') and apply and not live:
             # Only act on fresh coordinator evidence; each added worker returns to HQ.
             snap=watch.collect(cfg)
@@ -503,7 +565,9 @@ def tick(path,apply,shared_pool=False):
             tmp=root/'live-queue.tmp'
             tmp.write_text(json.dumps(snap));tmp.replace(root/'live-queue.json')
         if live and 'cpu_pool_mib' in cfg and 'reserve_mib' in cfg:
+            excess=max(0,sum(w.get('charged_mib',w['ram']) for w in active if not w['gpu'])-cfg['cpu_pool_mib'])
             result['capacity_reason']=dict(pool_mib=cfg['cpu_pool_mib'],reserve_mib=cfg['reserve_mib'],
+                burst_used_mib=excess,burst_available_mib=max(0,mem-base_mem),
                 advertised_cpu_mib=sum(w['ram'] for w in active if not w['gpu']),
                 available_after_reserve_mib=avail-cfg['reserve_mib'],
                 charged_cpu_mib=sum(w.get('charged_mib',w['ram']) for w in active if not w['gpu']),
@@ -515,7 +579,7 @@ def tick(path,apply,shared_pool=False):
         if live and cfg.get('lease_root'):
             try:
                 peaks=high_water(root,active)
-                pad_spare(result.get('slots',[]),peaks,mem,cfg['overhead_mib'])
+                pad_spare(result.get('slots',[]),peaks,base_mem,cfg['overhead_mib'])
                 result['slot_peaks_mib']=peaks
             except (OSError,ValueError,TypeError,AttributeError):
                 result['history_unavailable']=True
@@ -524,6 +588,14 @@ def tick(path,apply,shared_pool=False):
             if total>mem or micro_budget(root,cfg,active)!=cfg['_micro']:
                 (root/'micro.disabled').touch()
                 result.update(state='micro_guard',slots=[])
+        if live and mem>base_mem and result.get('slots'):
+            total=sum(s['ram']+s['overhead_mib']+s.get('padding_mib',0) for s in result['slots'])
+            if total>base_mem:
+                cores,budget,current,available=inventory(cfg)
+                if (active!=current or free!=cores or total>burst_budget(root,cfg,current,available,budget)
+                        or not 0<=time.time()-snap['observed_at']<=cfg['max_age']):
+                    result.update(state='burst_guard',slots=[],addable_mib=base_mem)
+                    result['capacity_reason']['burst_available_mib']=0
         # One locked inventory, disjoint CPU sets and cumulative RAM budget.
         for slot in result.get('slots',[]) if apply else ():
             ids=','.join(map(str,slot['cpus']))

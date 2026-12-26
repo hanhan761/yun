@@ -112,3 +112,35 @@ class ComputeHost(unittest.TestCase):
             localize_slots(slots,free,lambda i:i//26)
             self.assertEqual({c for s in slots for c in s['cpus']},free)
             self.assertEqual([len(s['cpus']) for s in slots],[n,28-n])
+
+class Burst(unittest.TestCase):
+    def test_bounds_and_accumulation(self):
+        from yun_pool_elastic import burst_room
+        cfg=dict(target='linux-new',cpu_pool_mib=94208,reserve_mib=43008)
+        self.assertEqual(burst_room(cfg,620,80000,93588,12000,12288),12908)
+        self.assertEqual(burst_room(cfg,0,80000,104852,12000,12288),1644)
+        self.assertEqual(burst_room(cfg,-100,80000,106496,12000,12288),0)
+        self.assertEqual(burst_room(cfg,620,60000,93588,15000,12288),620)
+        for k,v in [('target','workstation'),('reserve_mib',1),('cpu_pool_mib',100000)]:
+            self.assertEqual(burst_room(dict(cfg,**{k:v}),620,80000,93588,12000,12288),620)
+        for bad in [True,0,12289,-1,None,1.5]:
+            self.assertEqual(burst_room(cfg,620,80000,93588,12000,bad),620)
+        rng=random.Random(310)
+        for _ in range(5000):
+            active=rng.randint(0,106496)
+            base=max(0,94208-active)
+            available=rng.randint(0,128528)
+            growth=rng.randint(0,70000)
+            n=burst_room(cfg,base,available,active,growth,12288)
+            self.assertGreaterEqual(n,base)
+            self.assertLessEqual(active+n,106496)
+            if n>base:self.assertLessEqual(n+growth+43008+2048,available)
+
+    def test_no_evidence_no_loan(self):
+        from yun_pool_elastic import burst_budget
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for val in (None,'{}','[]','not json'):
+                if val:(root/'cpu-burst.json').write_text(val)
+                self.assertEqual(burst_budget(root,dict(target='linux-new'),[],80000,620),620)

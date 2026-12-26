@@ -229,7 +229,7 @@ for row in x.get('active',[]):
         folder=pathlib.Path('/sys/fs/cgroup')/group.lstrip('/')
         if not folder.name.startswith('yun-') or '..' in folder.parts:continue
         def mib(name):return (int((folder/name).read_text())+1048575)//1048576
-        memory.append(dict(unit=folder.name,advertised_mib=row['ram'],current_mib=mib('memory.current'),
+        memory.append(dict(unit=folder.name,advertised_mib=row['ram'],charged_mib=row.get('charged_mib'),current_mib=mib('memory.current'),
                            peak_mib=mib('memory.peak'),gpu=row['gpu']))
     except (OSError,StopIteration,ValueError):continue
 flags=[]
@@ -243,16 +243,28 @@ if 'cpu' in pressure and 0<=time.time()-x['at']<=15:
     if gpu.strip().split(',')[0].strip()=='0' and pressure['gpu']['running']:
         flags.append('gpu_reserved_zero_sample_check_stage')
 reconcile=None
+lost_mib=None
 try:
     state=json.loads((pathlib.Path.home()/'.local/state/yun-reconcile/summary.json').read_bytes())
-    if 0<=time.time()-state['at']<=180:reconcile=state['states']
+    if 0<=time.time()-state['at']<=180:
+        reconcile=state['states']
+        records=json.loads((pathlib.Path.home()/'.local/state/yun-reconcile/records.json').read_bytes())
+        units=set()
+        for key,value in reconcile.items():
+            if value!='lost_running':continue
+            proc=pathlib.Path('/proc')/str(int(records[key]['pid']))
+            if (proc/'stat').read_text().rsplit(')',1)[1].split()[19]!=records[key]['ticks']:
+                raise ValueError('process changed')
+            units.add(pathlib.Path((proc/'cgroup').read_text().strip()).name)
+        if units.issubset({w['unit'] for w in memory}):
+            lost_mib=sum(w['advertised_mib'] for w in memory if w['unit'] in units)
 except (OSError,KeyError,TypeError,ValueError):pass
 levels={str(i):dict(ready=0,running=0,blocked=0) for i in (1,2,3)}
 for item in s['tasks']:
     weight=item.get('priority',0)
     level='1' if weight>=10000 else '2' if weight>=10 else '3'
     levels[level]['running' if item['state']=='running' else 'ready' if item.get('ready') else 'blocked']+=1
-print(json.dumps(dict(reconcile=reconcile,ready_seconds=state.get('ready_seconds') if reconcile is not None else None,priority_counts=levels,capacity=x.get('capacity_reason'),slot_peaks_mib=x.get('slot_peaks_mib'),worker_memory=memory,utilization_checks=flags,intake=intake,source=x.get('source','legacy'),expansion_blocked=x.get('blocked',[])[:32],cpu_busy_percent=busy,queue_pressure=pressure,service_faults=faults,state=x['state'],scope=x.get('scope','legacy'),age=int(time.time()-x['at']),
+print(json.dumps(dict(reconcile=reconcile,lost_worker_mib=lost_mib,ready_seconds=state.get('ready_seconds') if reconcile is not None else None,priority_counts=levels,capacity=x.get('capacity_reason'),slot_peaks_mib=x.get('slot_peaks_mib'),worker_memory=memory,utilization_checks=flags,intake=intake,source=x.get('source','legacy'),expansion_blocked=x.get('blocked',[])[:32],cpu_busy_percent=busy,queue_pressure=pressure,service_faults=faults,state=x['state'],scope=x.get('scope','legacy'),age=int(time.time()-x['at']),
     free_mib=x['free_mib'],gpu=gpu.strip(),gpu_waiting=s['gpu_waiting'],
     ready_gpu_waiting=s.get('ready_gpu_waiting'),snapshot_age=int(time.time()-s['observed_at']),
     local_ready_gpu=sum(1 for t in s['tasks'] if t['gpus'] and t.get('ready')

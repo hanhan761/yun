@@ -368,18 +368,25 @@ def status(raw):
         if rec is None:
             reasons.append('进程对账待更新')
         else:
+            count=sum(state=='lost_running' for state in rec.values())
+            if count:
+                reasons.append(f'失联计算 {count}')
             for key,value in rec.items():
-                if value in ('uncertain','lost_running','review'):
+                if value in ('uncertain','review'):
                     reasons.append(key+' '+{'uncertain':'现场待核','lost_running':'计算中·调度失联','review':'结束待核'}[value])
         cap=s.get('capacity') or {}
-        if cap and blocks:
+        if cap and blocks and not cap.get('charged_cpu_mib'):
             reasons.append('内存可用/已承诺/可新增 %.1f/%.1f/%.1f GiB'%(
                 s['free_mib']/1024,cap['advertised_cpu_mib']/1024,max(0,s['addable_mib'])/1024))
         ages=s.get('ready_seconds') or {}
         levels=s.get('priority_counts')
         shared = (cpu['waiting_on_dependencies'], s.get('gpu_waiting'), gpu['waiting_on_dependencies'])
+        if cap.get('charged_cpu_mib') and blocks and any(b.get('missing_mib') for b in blocks):
+            reasons = [r for r in reasons if '项限其他机器' not in r and not r.startswith('CPU ')]
+            if any(b.get('missing_mib') for b in blocks):
+                reasons = [r for r in reasons if r!='执行器忙']
         print(f"{label}  CPU {s['cpu_busy_percent']}%  GPU {s['gpu'].split(',')[0]}%  "
-              f"运行 {cpu['running']+gpu['running']}  候选 CPU 排队 {ready}  "
+              f"运行 {cpu['running']+gpu['running']}  CPU 候选 {ready}  "
               + '，'.join(reasons))
     intake = samples['workstation'].get('intake') or {}
     if not raw:
@@ -393,7 +400,7 @@ def status(raw):
         if levels:
             print('就绪  '+'  '.join(f"P{k} {v['ready']}"+(f"（已观察等待 {ages[k]//60}分）" if ages.get(k,0)>=60 and v['ready'] else '') for k,v in levels.items()))
         waiting, gpu_count, dependent = shared
-        print(f"共享池  CPU 等前置 {waiting}  GPU 排队 {gpu_count}（等前置 {dependent}）  双机候选有重叠，勿相加")
+        if waiting or gpu_count:print(f"共享池  CPU 等前置 {waiting}  GPU 排队 {gpu_count}（等前置 {dependent}）")
     return int(failed)
 
 

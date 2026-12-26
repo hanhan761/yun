@@ -51,6 +51,70 @@ def improve_pack(rows, cores, memory, overhead):
                 return (baseline-{i})|{j,k},True
     return baseline,False
 
+
+def calibrated(extra):
+    if type(extra) is not int or extra <= 0:
+        return 512
+    return min(512, max(96, ((2*extra+31)//16)*16))
+
+
+def signature(cfg):
+    import sys
+    parts=[cfg['hostname'], cfg['sha256'], sys.version,
+           Path('/proc/sys/kernel/random/boot_id').read_text().strip()]
+    for name in ('yun_pool_elastic.py','yun_pool_worker.py','yun_pool_watch.py'):
+        parts.append(hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest())
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def micro_budget(root,cfg,active):
+    # Only a local, matching measurement enables the smaller *new* cgroup.
+    profile=root/'micro.json'
+    if not profile.is_file() or (root/'micro.disabled').exists() or cfg['overhead_mib']!=512:
+        return 512
+    try:
+        row=json.loads(profile.read_bytes())
+        if row['signature']!=signature(cfg) or type(row['samples']) is not int or row['samples']<20:
+            return 512
+        for worker in active:
+            if worker.get('micro_fault'):
+                (root/'micro.disabled').touch()
+                return 512
+        psi={l.split()[0]:dict(p.split('=') for p in l.split()[1:])
+             for l in Path('/proc/pressure/memory').read_text().splitlines()}
+        if any(float(psi[k][a])!=0 for k in ('some','full') for a in ('avg10','avg60')):
+            return 512
+        return calibrated(row['extra_mib'])
+    except (OSError,KeyError,TypeError,ValueError,IndexError):
+        return 512
+
+
+def pack_costs(rows,cores,memory,default,micro):
+    # Compare against unchanged packing. Never trade away a baseline slot.
+    chosen,gain=improve_pack(rows,cores,memory,default)
+    costs=[default]*len(rows)
+    if micro>=default:
+        return chosen,costs,gain
+    reduced=[micro if n==1 and 0<ram<=1024 else default for _,n,ram in rows]
+    free=cores-sum(rows[i][1] for i in chosen)
+    spare=memory-sum(rows[i][2]+reduced[i] for i in chosen)
+    added=[]
+    for i,(_,n,ram) in enumerate(rows):
+        if i not in chosen and n<=free and ram+reduced[i]<=spare:
+            added.append(i)
+            free-=n
+            spare-=ram+reduced[i]
+    if added:
+        chosen.update(added)
+        # Give back any unnecessary reduction, largest requests first.
+        for i in sorted(chosen,key=lambda i:(-rows[i][2],i)):
+            delta=default-reduced[i]
+            if spare>=delta:
+                spare-=delta
+                reduced[i]=default
+        costs=reduced
+    return chosen,costs,int(gain)+len(added)
+
 def plan(cfg, snapshot, free, mem, now):
     if not 0 <= now-snapshot['observed_at'] <= cfg['max_age']:
         return {'state':'stale'}
@@ -90,7 +154,7 @@ def plan(cfg, snapshot, free, mem, now):
     blocked=[]
     host=tag(cfg['target'])
     ready=[t for t in snapshot['tasks'] if t['state']=='waiting' and t.get('ready',True)]
-    for t in sorted(ready,key=lambda t:(-t.get('priority',0),len(t['requests']))):
+    for t in sorted(ready,key=lambda t:(-t.get('priority',0),len(t['requests']),t['job'])):
         if consume(t,t['eligible_workers']):
             continue
         # Shared workers are still constrained by the exact local CPU
@@ -106,19 +170,21 @@ def plan(cfg, snapshot, free, mem, now):
             continue
         count,ram=options[0]['cpus'],options[0]['mem']
         rows.append((t,count,ram))
-    selected,changed=improve_pack(rows,len(free),mem,cfg['overhead_mib'])
+    default=cfg['overhead_mib']
+    micro=cfg.get('_micro',default)
+    selected,costs,changed=pack_costs(rows,len(free),mem,default,micro)
     for i,(t,count,ram) in enumerate(rows):
         if i not in selected:
             continue
         cpus=sorted(free)[:count]
         free=free.difference(cpus)
-        mem-=ram+cfg['overhead_mib']
-        proposals.append(dict(job=t['job'],task=t['task'],cpus=cpus,ram=ram))
+        mem-=ram+costs[i]
+        proposals.append(dict(job=t['job'],task=t['task'],cpus=cpus,ram=ram,overhead_mib=costs[i]))
     for i,(t,count,ram) in enumerate(rows):
         if i not in selected:
             blocked.append(dict(job=t['job'],task=t['task'],cpus=count,mem_mib=ram,
                 missing_threads=max(0,count-len(free)),
-                missing_mib=max(0,ram+cfg['overhead_mib']-mem)))
+                missing_mib=max(0,ram+(micro if count==1 and ram<=1024 else default)-mem)))
     return dict(state='ready' if proposals else 'no_unserved_fit',slots=proposals,blocked=blocked,
                 packing_gain=int(changed))
 
@@ -161,11 +227,11 @@ def high_water(root,active):
 
 def pad_spare(slots,peaks,mem,overhead):
     # Do not displace another planned task or inflate the RAM advertised to HQ.
-    spare=max(0,mem-sum(s['ram']+overhead for s in slots))
+    spare=max(0,mem-sum(s['ram']+s.get('overhead_mib',overhead) for s in slots))
     for slot in slots:
         ram=slot['ram']
         peak=peaks.get(f"{len(slot['cpus'])}:{ram}",0)
-        pad=min(spare,ram//8,max(0,(peak*11+9)//10-ram-overhead))
+        pad=min(spare,ram//8,max(0,(peak*11+9)//10-ram-slot.get('overhead_mib',overhead)))
         slot['padding_mib']=pad
         spare-=pad
 
@@ -194,6 +260,8 @@ def inventory(cfg):
             ram,=[int(s.split('(')[1].split(')')[0]) for s in args if s.startswith('--resource=mem=sum(')]
             free-=ids
             gpu=any(s.startswith('--resource=gpus/') for s in args)
+            fault=False
+            charged=ram
             if not gpu:
                 budget-=ram
                 if cfg.get('lease_root') and any(s.startswith('--idle-timeout=') for s in args):
@@ -203,15 +271,22 @@ def inventory(cfg):
                         line=next(s[3:] for s in (f.parent/'cgroup').read_text().splitlines() if s.startswith('0::/'))
                         group=Path('/sys/fs/cgroup')/line.lstrip('/')
                         if group.name.startswith('yun-elastic-worker-') and '..' not in group.parts:
-                            charged=max(charged,(int((group/'memory.max').read_text())+1048575)//1048576)
+                            limit=(int((group/'memory.max').read_text())+1048575)//1048576
+                            if group.name.startswith('yun-elastic-worker-micro-'):
+                                events=dict(line.split() for line in (group/'memory.events').read_text().splitlines())
+                                fault=limit<ram+96 or any(int(events[k]) for k in ('max','oom','oom_kill'))
+                                charged=max(ram+96,limit)
+                            else:
+                                charged=max(charged,limit)
                             if cfg.get('idle_reserve_mib') and ram>=32768:
                                 extra=committed_growth(charged,group)
-                    except (OSError,StopIteration,ValueError):
+                    except (OSError,StopIteration,ValueError,KeyError):
+                        fault=True
                         charged+=ram//8
                     budget-=charged-ram
                     if cfg.get('idle_reserve_mib') and ram>=32768:
                         growth+=charged if extra is None else extra
-            active.append(dict(pid=int(f.parent.name),cores=sorted(ids),ram=ram,gpu=gpu))
+            active.append(dict(pid=int(f.parent.name),cores=sorted(ids),ram=ram,gpu=gpu,charged_mib=charged,micro_fault=fault))
         except FileNotFoundError:continue
     avail=int(next(s.split()[1] for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemAvailable:')))//1024
     if cfg.get('lease_root'):
@@ -277,6 +352,7 @@ def tick(path,apply,shared_pool=False):
         live=shared_pool and apply
         snap=watch.collect(dict(cfg,active_only=True)) if live else json.loads(Path(cfg['snapshot']).read_bytes())
         free,mem,active,avail=inventory(cfg)
+        cfg['_micro']=micro_budget(root,cfg,active) if live and cfg.get('lease_root') else cfg['overhead_mib']
         now=time.time()
         result=plan(cfg,snap,free,mem,now)
         if live and idle_reserve(cfg,snap,active,result,avail):
@@ -302,7 +378,8 @@ def tick(path,apply,shared_pool=False):
             result['capacity_reason']=dict(pool_mib=cfg['cpu_pool_mib'],reserve_mib=cfg['reserve_mib'],
                 advertised_cpu_mib=sum(w['ram'] for w in active if not w['gpu']),
                 available_after_reserve_mib=avail-cfg['reserve_mib'],
-                blocked_count=len(result.get('blocked',[])))
+                charged_cpu_mib=sum(w.get('charged_mib',w['ram']) for w in active if not w['gpu']),
+                micro_overhead_mib=cfg['_micro'],blocked_count=len(result.get('blocked',[])))
         result.update(scope='shared_pool' if shared_pool else cfg['prefix'],at=now,host=cfg['hostname'],waiting=snap['waiting'],running=snap['running'],
                       gpu_waiting=snap['gpu_waiting'],active=active,free_mib=avail,addable_mib=mem,
                       free_cores=sorted(free),launched=[])
@@ -313,10 +390,17 @@ def tick(path,apply,shared_pool=False):
                 result['slot_peaks_mib']=peaks
             except (OSError,ValueError,TypeError,AttributeError):
                 result['history_unavailable']=True
+        if any(s.get('overhead_mib',512)<cfg['overhead_mib'] for s in result.get('slots',[])):
+            total=sum(s['ram']+s['overhead_mib']+s.get('padding_mib',0) for s in result['slots'])
+            if total>mem or micro_budget(root,cfg,active)!=cfg['_micro']:
+                (root/'micro.disabled').touch()
+                result.update(state='micro_guard',slots=[])
         # One locked inventory, disjoint CPU sets and cumulative RAM budget.
         for slot in result.get('slots',[]) if apply else ():
             ids=','.join(map(str,slot['cpus']))
-            folder=root/('worker-'+str(time.time_ns()))
+            overhead=slot.get('overhead_mib',cfg['overhead_mib'])
+            small=overhead<cfg['overhead_mib']
+            folder=root/(('worker-micro-' if small else 'worker-')+str(time.time_ns()))
             folder.mkdir(mode=0o700)
             args=['--detect-resources=none','--cpus=[['+ids+']]','--resource=mem=sum('+str(slot['ram'])+')',
                   '--resource='+tag(cfg['target'])+'=sum(1000000)','--idle-timeout=30s' if live else '--idle-timeout=120s']
@@ -331,12 +415,16 @@ def tick(path,apply,shared_pool=False):
             unit='yun-elastic-'+folder.name
             try:
                 subprocess.run(['systemd-run','--user','--quiet','--collect','--unit='+unit,
-                            '--property=MemorySwapMax=0','--property=MemoryMax='+str(slot['ram']+cfg['overhead_mib']+slot.get('padding_mib',0))+'M',
+                            *(['--property=ExecStopPost=/usr/bin/python3 -c "import os,pathlib; os.environ.get(\'SERVICE_RESULT\') == \'success\' or pathlib.Path(os.sys.argv[1]).touch()" '+str(root/'micro.disabled')] if small else []),
+                            '--property=MemorySwapMax=0','--property=MemoryMax='+str(slot['ram']+overhead+slot.get('padding_mib',0))+'M',
                             '--property=AllowedCPUs='+ids.replace(',',' '),'/usr/bin/taskset','-c',ids,*cmd],check=True,timeout=15)
             except (OSError,subprocess.SubprocessError) as exc:
+                if small:
+                    (root/'micro.disabled').touch()
                 # Preserve uncertain unit ownership, never reuse its cores here.
                 result.setdefault('launch_errors',[]).append(dict(slot,unit=unit,error=type(exc).__name__))
                 result['state']='launch_error'
+                if small:break
                 continue
             result['launched'].append(dict(slot,unit=unit))
             (folder/'allocation.json').write_text(json.dumps(dict(result,slots=[slot],launched=result['launched'][-1:])))

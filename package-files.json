@@ -107,6 +107,8 @@
     "tests/test_yun_ready.py",
     "tests/test_yun_pool_parallel.py",
     "tests/integration_yun_pool_parallel.py",
+    "tests/integration_yun_micro.py",
+    "tests/test_yun_micro.py",
     "assets/yun-pool-capacity.service",
     "assets/yun-pool-capacity.timer",
     "scripts/yun_handoff.py",

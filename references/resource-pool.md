@@ -10,6 +10,12 @@
 - `yun status` 只查双机，候选任务可能重叠。加 --json 供程序读取；queue fleet 查看双机明细，独立超算适配器不在此包内。退出码 2 表示检查或回执异常，3 表示需对账；均不可据此自动重投。
 - 本机命令由已在 PATH 的用户 bin/yun.ps1 转发，不需要改 Profile。其他机器可直接用 Python 3 加技能 scripts/yun.py 的绝对路径代替 yun，或将 scripts/yun.ps1 放到自己的命令目录并按实际安装定位 Python 和技能。无需新服务。
 
+## 微型补位
+
+不改变提交命令。只为新建的单核、至多 1024 MiB CPU 槽在常规装箱之外补位。保留全部原选项，按实际 cgroup 上限扣账。capacity.micro_overhead_mib 是当前可用微型开销，charged_cpu_mib 含额外开销，lost_worker_mib 是失联作业所在执行器去重后的声明量（已包含在总量中）。
+
+默认 512 MiB。授权隔离环境运行 tests/integration_yun_micro.py pool.json，至少 20 次，额外峰值两倍加 16、向上对齐 16，限 96–512 MiB。仅复验通过后在池私有目录 micro.json 写入 samples、extra_mib 和本机 signature(cfg)。机器重启、版本不匹配或内存压力时恢复默认。micro.disabled 禁用新策略，复核后才可重新启用；不重启运行中的 worker。
+
 ## 失联对账
 
 yun status 中 P1–P3 按共享队列计数，等待时间从首次连续观察就绪算起，不是提交时长。内存可用不等于可新增额度。

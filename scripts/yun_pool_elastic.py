@@ -34,6 +34,7 @@ def improve_pack(rows, cores, memory, overhead):
     attempts=0
     for i in reversed(chosen):
         t,n,ram=rows[i]
+        if t.get('yielded'):continue
         for pos,j in enumerate(spare[:-1]):
             a,x,m=rows[j]
             for k in spare[pos+1:pos+65]:
@@ -116,6 +117,38 @@ def pack_costs(rows,cores,memory,default,micro):
     return chosen,costs,int(gain)+len(added)
 
 
+def throughput_pack(rows, cores, memory, default, micro):
+    """Compare feasible packs before launch. One yield per waiting task."""
+    base,costs,gain=pack_costs(rows,cores,memory,default,micro)
+    if not base or len(rows)-len(base)<2 or len(rows)>512:
+        return base,costs,gain,set()
+    def priority(i):
+        return rows[i][0].get('priority',0)
+    def score(ids):
+        return len(ids),sum(rows[i][1] for i in ids),-sum(rows[i][2]+costs[i] for i in ids)
+    # Keep P1 and previous yields. Never pay for extra slots by dropping a
+    # priority tier or using fewer CPU threads. Costs stay tied to each row.
+    fixed={i for i in base if rows[i][0].get('yielded') or priority(i)>=10000}
+    best=base
+    for metric in (lambda n,m:m,lambda n,m:m/n,lambda n,m:n):
+        left,space=cores,memory
+        pick=set()
+        for i in sorted(range(len(rows)),key=lambda i:(i not in fixed,-priority(i),metric(*rows[i][1:]),i)):
+            _,n,ram=rows[i]
+            if n<=left and ram+costs[i]<=space:
+                left-=n
+                space-=ram+costs[i]
+                pick.add(i)
+        if len(pick)<=len(base) or score(pick)[1]<score(base)[1] or score(pick)<=score(best):
+            continue
+        removed=sorted(map(priority,base-pick),reverse=True)
+        added=sorted(map(priority,pick-base),reverse=True)
+        if any(a<b for a,b in zip(added,removed)):
+            continue
+        best=pick
+    return best,costs,int(gain)+len(best)-len(base),base-best
+
+
 def preferred_order(task,host):
     # Rank equal-priority alternatives oppositely on both hosts. No hard pin:
     # a single available machine can still absorb the entire backlog.
@@ -170,7 +203,7 @@ def plan(cfg, snapshot, free, mem, now):
     blocked=[]
     host=tag(cfg['target'])
     ready=[t for t in snapshot['tasks'] if t['state']=='waiting' and t.get('ready',True)]
-    for t in sorted(ready,key=lambda t:(-t.get('priority',0),len(t['requests']),
+    for t in sorted(ready,key=lambda t:(-t.get('priority',0),not t.get('yielded'),len(t['requests']),
             int(t.get('ready_since',0)//60),preferred_order(t,cfg['target']) if cfg.get('_spread') else 0,t['job'])):
         if consume(t,t['eligible_workers']):
             continue
@@ -189,7 +222,12 @@ def plan(cfg, snapshot, free, mem, now):
         rows.append((t,count,ram))
     default=cfg['overhead_mib']
     micro=cfg.get('_micro',default)
-    selected,costs,changed=pack_costs(rows,len(free),mem,default,micro)
+    deferred=[]
+    if cfg.get('_throughput'):
+        selected,costs,changed,skipped=throughput_pack(rows,len(free),mem,default,micro)
+        deferred=[[rows[i][0]['job'],rows[i][0]['task']] for i in sorted(skipped)]
+    else:
+        selected,costs,changed=pack_costs(rows,len(free),mem,default,micro)
     for i,(t,count,ram) in enumerate(rows):
         if i not in selected:
             continue
@@ -203,7 +241,7 @@ def plan(cfg, snapshot, free, mem, now):
                 missing_threads=max(0,count-len(free)),
                 missing_mib=max(0,ram+(micro if count==1 and ram<=1024 else default)-mem)))
     return dict(state='ready' if proposals else 'no_unserved_fit',slots=proposals,blocked=blocked,
-                packing_gain=int(changed))
+                packing_gain=int(changed),deferred=deferred)
 
 def physical(cpu):
     spec=Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list').read_text()
@@ -393,7 +431,12 @@ def tick(path,apply,shared_pool=False):
             try:
                 previous=json.loads((root/'live-queue.json').read_bytes())
                 ages=ready_order(snap,previous,now)
+                cfg['_throughput']=not (root/'throughput.disabled').exists()
+                owed={(t['job'],t['task']) for t in previous.get('tasks',[])
+                      if t.get('yielded') and t.get('state')=='waiting'}
                 for t in snap['tasks']:
+                    if cfg['_throughput'] and t.get('ready') and (t['job'],t['task']) in owed:
+                        t['yielded']=True
                     if t.get('ready'):
                         t['ready_since']=ages.get(str(t['job'])+'/'+str(t['task']),snap['observed_at'])
                 cfg['_spread']=True
@@ -414,6 +457,9 @@ def tick(path,apply,shared_pool=False):
             free,mem,active,avail=inventory(cfg)
             result=plan(cfg,snap,free,mem,time.time())
         if live:
+            deferred=set(map(tuple,result.get('deferred',[])))
+            for t in snap['tasks']:
+                if (t['job'],t['task']) in deferred:t['yielded']=True
             result['source']='hq_live'
             result['observed_at']=snap['observed_at']
             tmp=root/'live-queue.tmp'

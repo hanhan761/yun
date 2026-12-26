@@ -117,10 +117,10 @@ def pack_costs(rows,cores,memory,default,micro):
     return chosen,costs,int(gain)+len(added)
 
 
-def throughput_pack(rows, cores, memory, default, micro):
+def throughput_pack(rows, cores, memory, default, micro, dense=False):
     """Compare feasible packs before launch. One yield per waiting task."""
     base,costs,gain=pack_costs(rows,cores,memory,default,micro)
-    if not base or len(rows)-len(base)<2 or len(rows)>512:
+    if not base or len(rows)-len(base)<(1 if dense else 2) or len(rows)>512:
         return base,costs,gain,set()
     def priority(i):
         return rows[i][0].get('priority',0)
@@ -139,7 +139,13 @@ def throughput_pack(rows, cores, memory, default, micro):
                 left-=n
                 space-=ram+costs[i]
                 pick.add(i)
-        if len(pick)<=len(base) or score(pick)[1]<score(base)[1] or score(pick)<=score(best):
+        if len(pick)==len(base):
+            # A tie on the compute host must buy more cores without more RAM.
+            if not dense or score(pick)[1]<=score(base)[1] or score(pick)[2]<score(base)[2]:
+                continue
+            if any(len(rows[i][0]['requests'])==1 for i in base-pick):
+                continue
+        if score(pick)[1]<score(base)[1] or score(pick)<=score(best):
             continue
         removed=sorted(map(priority,base-pick),reverse=True)
         added=sorted(map(priority,pick-base),reverse=True)
@@ -147,6 +153,34 @@ def throughput_pack(rows, cores, memory, default, micro):
             continue
         best=pick
     return best,costs,int(gain)+len(best)-len(base),base-best
+
+
+def localize_slots(slots, free, package=None):
+    """Pack wide workers onto the socket with most free physical cores first."""
+    if not slots:
+        return
+    if package is None:
+        def package(cpu):
+            return int(Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id').read_text())
+    groups={}
+    try:
+        for cpu in sorted(free):
+            node=package(cpu)
+            if node<0:return
+            groups.setdefault(node,[]).append(cpu)
+    except (OSError,ValueError,KeyError):
+        return
+    if len(groups)<2:return
+    for slot in sorted(slots,key=lambda s:-len(s['cpus'])):
+        need=len(slot['cpus'])
+        ids=[]
+        while len(ids)<need:
+            group=max(groups.values(),key=len)
+            count=min(len(group),need-len(ids))
+            if not count:raise ValueError('insufficient physical cores')
+            ids.extend(group[:count])
+            del group[:count]
+        slot['cpus']=sorted(ids)
 
 
 def preferred_order(task,host):
@@ -223,8 +257,10 @@ def plan(cfg, snapshot, free, mem, now):
     default=cfg['overhead_mib']
     micro=cfg.get('_micro',default)
     deferred=[]
+    original_free=free
+    dense=cfg.get('_throughput') and cfg['target']=='linux-new' and cfg.get('_compute_first')
     if cfg.get('_throughput'):
-        selected,costs,changed,skipped=throughput_pack(rows,len(free),mem,default,micro)
+        selected,costs,changed,skipped=throughput_pack(rows,len(free),mem,default,micro,dense)
         deferred=[[rows[i][0]['job'],rows[i][0]['task']] for i in sorted(skipped)]
     else:
         selected,costs,changed=pack_costs(rows,len(free),mem,default,micro)
@@ -240,6 +276,7 @@ def plan(cfg, snapshot, free, mem, now):
             blocked.append(dict(job=t['job'],task=t['task'],cpus=count,mem_mib=ram,
                 missing_threads=max(0,count-len(free)),
                 missing_mib=max(0,ram+(micro if count==1 and ram<=1024 else default)-mem)))
+    if dense:localize_slots(proposals,original_free)
     return dict(state='ready' if proposals else 'no_unserved_fit',slots=proposals,blocked=blocked,
                 packing_gain=int(changed),deferred=deferred)
 
@@ -431,6 +468,7 @@ def tick(path,apply,shared_pool=False):
             try:
                 previous=json.loads((root/'live-queue.json').read_bytes())
                 ages=ready_order(snap,previous,now)
+                cfg['_compute_first']=not (root/'compute-first.disabled').exists()
                 cfg['_throughput']=not (root/'throughput.disabled').exists()
                 owed={(t['job'],t['task']) for t in previous.get('tasks',[])
                       if t.get('yielded') and t.get('state')=='waiting'}

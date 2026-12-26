@@ -83,3 +83,32 @@ class Throughput(unittest.TestCase):
             for p in (10,10000):
                 count=lambda ids:sum(rows[i][0]['priority']>=p for i in ids)
                 self.assertGreaterEqual(count(chosen),count(base))
+
+class ComputeHost(unittest.TestCase):
+    def test_compute_only(self):
+        snap=dict(observed_at=1,tasks=[row(1,1,16000)[0],row(2,4,12000)[0]],workers=[])
+        cfg=dict(shared_pool=True,overhead_mib=512,max_age=15,_spread=False,_compute_first=True,_throughput=True)
+        def choose(host):
+            return plan(dict(cfg,target=host),snap,set(range(4)),17000,2)
+        self.assertEqual(choose('workstation')['slots'][0]['job'],1)
+        self.assertEqual(choose('linux-new')['deferred'],[[1,0]])
+        snap['tasks'][0]['yielded']=True
+        self.assertEqual(choose('linux-new')['slots'][0]['job'],1)
+        snap['tasks'][0].pop('yielded')
+        cfg['_compute_first']=False
+        self.assertEqual(choose('linux-new')['slots'][0]['job'],1)
+
+    def test_socket_placement(self):
+        from yun_pool_elastic import localize_slots
+        slots=[dict(cpus=[24]),dict(cpus=[25,26,27,28])]
+        free=set(range(24,52))
+        localize_slots(slots,free,lambda i:i//26)
+        self.assertEqual(slots[1]['cpus'],[26,27,28,29])
+        self.assertEqual(slots[0]['cpus'],[30])
+        localize_slots(slots,free,lambda i:{}[i])
+        self.assertEqual(slots[0]['cpus'],[30])
+        for n in range(1,27):
+            slots=[dict(cpus=list(range(n))),dict(cpus=list(range(n,28)))]
+            localize_slots(slots,free,lambda i:i//26)
+            self.assertEqual({c for s in slots for c in s['cpus']},free)
+            self.assertEqual([len(s['cpus']) for s in slots],[n,28-n])

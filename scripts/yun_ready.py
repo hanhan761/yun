@@ -36,6 +36,7 @@ def main(argv=None):
     parser.add_argument('manifests', type=Path, nargs='+')
     parser.add_argument('--confirm-target', required=True, choices=['workstation'])
     parser.add_argument('--pool', type=Path)
+    parser.add_argument('--priority', type=int, choices=(1,2,3), help='1 urgent, 2 normal, 3 background')
     args = parser.parse_args(argv)
     allowed = None
     for parent in (Path.cwd(), *Path.cwd().parents):

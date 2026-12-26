@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import sqlite3
+from contextlib import closing
 
 import yun_queue as queue
 
@@ -16,7 +18,7 @@ BATCH = re.compile('[0-9a-f]{64}')
 
 def project():
     here = Path.cwd()
-    return next((d for d in (here, *here.parents) if (d/'.yun-pool.json').is_file()), here)
+    return next((d for d in (here, *here.parents) if (d/'.yun-pool.json').is_file() or (d/'.yun-run.json').is_file()), here)
 
 
 def pointer():
@@ -34,8 +36,14 @@ def remember(batch):
     os.replace(f.name, path)
 
 
-def prepare(paths):
-    marker = project()/'.yun-pool.json'
+def prepare(paths, priority=None):
+    levels = {}
+    root = project()
+    plan = root/'.yun-run.json'
+    if plan.exists() and json.loads(plan.read_text(encoding='utf-8-sig')).get('mode')!='pool':
+        raise ValueError('项目使用原生产者，不允许快捷提交')
+    marker = next((p/'.yun-pool.json' for p in (root,*root.parents)
+                   if (p/'.yun-pool.json').is_file()), root/'.yun-pool.json')
     allowed = json.loads(marker.read_bytes()).get('allowed_targets') if marker.exists() else None
     if allowed is not None and (not isinstance(allowed, list) or not all(isinstance(t,str) for t in allowed)):
         raise ValueError('项目 allowed_targets 无效')
@@ -43,8 +51,8 @@ def prepare(paths):
     placeholder = False
     for path in paths:
         try:
-            data = path.read_bytes()
-            job = queue.validate(json.loads(data.decode('utf-8-sig')))
+            raw = path if isinstance(path,dict) else json.loads(path.read_text(encoding='utf-8-sig'))
+            job = queue.validate(raw, priority)
             for task in job['tasks']:
                 if not task.get('work_key') or not task.get('completion'):
                     raise ValueError('缺少 work_key 或 completion')
@@ -52,23 +60,147 @@ def prepare(paths):
                 if key in seen:
                     raise ValueError('批内 work_key 重复')
                 seen.add(key)
+                level = 'P'+str(queue.priority_level(task['priority']))
+                levels[level] = levels.get(level, 0) + 1
                 placeholder |= any(p['release_sha256']=='0'*64 for p in task['placements'])
                 targets.update(p['target'] for p in task['placements'])
             if allowed is not None and not targets.issubset(allowed):
                 raise ValueError('执行机超出项目范围')
-            frozen.append(data)
+            frozen.append(queue.canonical(job).encode())
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-            raise ValueError(f'{path}: {exc}') from exc
+            source = '.yun-run.json' if isinstance(path,dict) else path
+            raise ValueError(f'{source}: {exc}') from exc
     pool = json.loads(queue.resolve_pool(None, targets).read_bytes())
     if pool['coordinator'] != 'workstation':
         raise ValueError('共享队列协调机不是 workstation')
     queue.absolute(pool['server_dir'], 'server_dir')
     if not BATCH.fullmatch(pool['adapter_sha256']):
         raise ValueError('队列适配器摘要无效')
-    return frozen, dict(manifests=len(paths), tasks=len(seen), targets=sorted(targets), placeholder=placeholder)
+    return frozen, dict(priorities=levels, manifests=len(paths), tasks=len(seen), targets=sorted(targets), placeholder=placeholder, local_ready=not placeholder)
 
 
-def exchange(action, args):
+def register(files):
+    root = project()
+    names = []
+    for file in files:
+        try:
+            names.append(file.resolve(strict=True).relative_to(root).as_posix())
+        except ValueError:
+            raise ValueError('只能登记项目目录内的清单') from None
+    # Never replace an existing plan (including an original-producer marker).
+    path = root/'.yun-run.json'
+    try:
+        with path.open('x',encoding='utf-8') as stream:
+            json.dump(dict(mode='pool',manifests=names),stream,ensure_ascii=False,indent=2)
+            stream.write('\n')
+    except FileExistsError:
+        raise ValueError('.yun-run.json 已存在，未覆盖') from None
+
+
+def project_plan():
+    root = project()
+    path = root/'.yun-run.json'
+    if not path.is_file():
+        raise ValueError('未登记 .yun-run.json。通用清单用 yun submit 文件；已有台账请走原项目入口。')
+    plan = json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(plan, dict) or plan.get('mode') != 'pool':
+        raise ValueError('不是通用共享池项目，请沿用原生产者；未提交。')
+    if set(plan) == {'mode', 'manifests'}:
+        names = plan['manifests']
+        if not isinstance(names, list) or not names:
+            raise ValueError('manifests 应为非空文件列表')
+        files = []
+        for name in names:
+            if not isinstance(name, str) or not name or Path(name).anchor:
+                raise ValueError('清单必须是项目内相对路径')
+            file = (root/name).resolve()
+            if root not in file.parents or not file.is_file():
+                raise ValueError('清单不存在或不在项目内')
+            files.append(file)
+        return files
+    if set(plan) != {'mode','name','defaults','tasks'}:
+        raise ValueError('只允许 manifests 或 name + defaults + tasks，不能混用')
+    defaults = plan['defaults']
+    if not isinstance(defaults, dict) or set(defaults) - {
+            'placements','cpus','gpus','mem_mib','min_vram_mib','storage','completion','worker_class'}:
+        raise ValueError('defaults 仅允许资源、候选机与验收条件')
+    if not isinstance(plan['tasks'], list) or not all(isinstance(t,dict) for t in plan['tasks']):
+        raise ValueError('tasks 应为子任务列表')
+    tasks = []
+    for row in plan['tasks']:
+        task = dict(defaults, **row)
+        extra = task.pop('args', [])
+        if not isinstance(extra,list) or not all(isinstance(a,str) for a in extra):
+            raise ValueError('args 必须为字符串数组')
+        if extra:
+            task['placements'] = [dict(p,argv=p['argv']+extra) for p in task['placements']]
+        tasks.append(task)
+    return [dict(schema_version=1, name=plan['name'], tasks=tasks)]
+
+
+def index_path():
+    return pointer().with_suffix('.sqlite3')
+
+
+def save_index(batch, frozen):
+    # Keep no argv, project paths, credentials or raw work keys.
+    import time
+    rows = [(batch, queue.work_fingerprint(t), i, j, queue.priority_level(t['priority']))
+            for i,blob in enumerate(frozen) for j,t in enumerate(json.loads(blob)['tasks'])]
+    with closing(sqlite3.connect(index_path(),timeout=4)) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS batches(batch TEXT PRIMARY KEY, stamp INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS tasks(batch TEXT, fingerprint TEXT, job INTEGER, task INTEGER, level INTEGER, PRIMARY KEY(batch,fingerprint))')
+        db.execute('CREATE INDEX IF NOT EXISTS lookup ON tasks(fingerprint)')
+        db.execute('INSERT OR REPLACE INTO batches VALUES(?,?)',(batch,time.time_ns()))
+        db.executemany('INSERT OR REPLACE INTO tasks VALUES(?,?,?,?,?)',rows)
+        db.execute('DELETE FROM batches WHERE batch NOT IN (SELECT batch FROM batches ORDER BY stamp DESC LIMIT 128)')
+        db.execute('DELETE FROM tasks WHERE batch NOT IN (SELECT batch FROM batches)')
+
+
+def history(work_key=None):
+    path = index_path()
+    if not path.is_file():
+        return []
+    query = 'SELECT b.batch,b.stamp,count(*) FROM batches b JOIN tasks t ON b.batch=t.batch'
+    args = ()
+    if work_key is not None:
+        query += ' WHERE t.fingerprint=?'
+        args = (queue.work_fingerprint({'work_key':work_key}),)
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+        return [dict(batch=b, recorded_ns=stamp, tasks=count) for b,stamp,count in
+                db.execute(query+' GROUP BY b.batch ORDER BY b.stamp DESC',args)]
+
+
+def binding(report,path):
+    """Compare a single existing Endnote task snapshot; no network write or acceptance."""
+    item = json.loads(path.read_text(encoding='utf-8-sig'))
+    metrics = item.get('metrics') or {}
+    hq = metrics.get('hq_job_id')
+    level = metrics.get('yun_priority')
+    task = metrics.get('hq_task_id')
+    if type(hq) is not int or type(level) is not int or level not in (1,2,3):
+        raise ValueError('缺少有效的 hq_job_id 或 yun_priority')
+    matches = [r for r in report['jobs'] if r.get('hq_job_id')==hq and r['state']=='submitted']
+    if len(matches)!=1 or not index_path().is_file():
+        raise ValueError('作业号与已确认回执不匹配，或无本地优先级记录')
+    with closing(sqlite3.connect(index_path().as_uri()+'?mode=ro',uri=True)) as db:
+        rows = dict(db.execute('SELECT task,level FROM tasks WHERE batch=? AND job=?',
+                               (report['batch'],matches[0]['index'])))
+    if task is not None:
+        if type(task) is not int or task not in rows:
+            raise ValueError('子任务编号不匹配')
+        rows = {task: rows[task]}
+    if set(rows.values())!={level}:
+        raise ValueError('优先级不匹配或混合档位缺少 hq_task_id')
+    p = (item.get('assessment') or {}).get('progress') or {}
+    counts = all(type(p.get(k)) is int for k in ('current','total'))
+    complete = (counts and 0 <= p['current'] <= p['total'] and p['total']>0
+                and isinstance(p.get('unit'),str) and bool(p['unit'].strip())
+                and type(p.get('sampled_at')) in (float,int) and 0<p['sampled_at']<float('inf'))
+    return dict(hq_job_id=hq,priority=level,progress_fields='present' if complete else 'incomplete')
+
+
+def exchange(action, args, frozen=()):
     # Keep the original CLI, role checks, probe, adapter and admission lock.
     cmd = [sys.executable, '-X', 'utf8', '-B', str(Path(__file__).with_name('yun.py')),
            'queue', action, *args]
@@ -85,7 +217,8 @@ def exchange(action, args):
                     print('批次号：'+batch, file=sys.stderr, flush=True)
                     try:
                         remember(batch)
-                    except OSError:
+                        save_index(batch, frozen)
+                    except (OSError,sqlite3.Error):
                         print('无法保存本地索引，请保留批次号。', file=sys.stderr)
                 elif line.startswith('ERROR:'):
                     problem = line.strip()[:250]
@@ -143,10 +276,31 @@ def status(raw):
             reasons.append('执行器忙')
         if cpu['other_placements']:
             reasons.append(str(cpu['other_placements'])+' 项限其他机器')
+        for kind, pressure in (('CPU',cpu),('GPU',gpu)):
+            reason = pressure.get('reason')
+            if reason == 'unknown_contract_or_dependency':
+                reasons.append(kind+' 请求或依赖待核对')
+            if pressure.get('no_capacity'):
+                reasons.append(f"{kind} {pressure['no_capacity']} 项无匹配容量")
+            if kind=='GPU':
+                if reason=='matching_workers_busy':
+                    reasons.append('GPU 执行器忙')
+                elif reason=='matching_backlog':
+                    reasons.append('GPU 有匹配候选，待调度')
+                if pressure.get('other_placements'):
+                    reasons.append(f"GPU {pressure['other_placements']} 项限其他机器")
         shared = (cpu['waiting_on_dependencies'], s.get('gpu_waiting'), gpu['waiting_on_dependencies'])
         print(f"{label}  CPU {s['cpu_busy_percent']}%  GPU {s['gpu'].split(',')[0]}%  "
               f"运行 {cpu['running']+gpu['running']}  候选 CPU 排队 {ready}  "
               + '，'.join(reasons))
+    intake = samples['workstation'].get('intake') or {}
+    if not raw:
+        if intake.get('pending_batches'):
+            print(f"待准入 {intake['pending_batches']} 批｜最早等待 {intake.get('oldest_marker_seconds','?')} 秒")
+        if intake.get('recent_review'):
+            print(f"近期需对账 {len(intake['recent_review'])} 批｜yun receipt --history，不要重投")
+        if intake.get('state')=='unavailable':
+            print('接管记录暂不可查')
     if shared:
         waiting, gpu_count, dependent = shared
         print(f"共享池  CPU 等前置 {waiting}  GPU 排队 {gpu_count}（等前置 {dependent}）  双机候选有重叠，勿相加")
@@ -156,33 +310,70 @@ def status(raw):
 def main():
     parser = argparse.ArgumentParser(prog='yun')
     subs = parser.add_subparsers(dest='action', required=True)
-    for name, desc in [('submit','将明确指定的通用清单一次交给 4090 共享队列'),
+    for name, desc in [('run','交接显式登记的 .yun-run.json，不扫描目录'),('submit','将明确指定的通用清单一次交给 4090 共享队列'),
                        ('check','只检查清单和本地登记，不联网、不提交'),
                        ('receipt','只读查询指定批次或本项目最近一次提交'),
                        ('status','只读查看 3090 和 4090')]:
         sub = subs.add_parser(name,help=desc,description=desc)
         sub.add_argument('--json', action='store_true')
-        if name in ('submit','check'):
-            sub.add_argument('files',type=Path,nargs='+')
+        if name in ('run','submit','check'):
+            sub.add_argument('--priority', type=int, choices=(1,2,3), help='整批：1 紧急，2 常规，3 不着急；省略则沿用清单')
+            if name=='check':
+                sub.add_argument('--save',action='store_true',help='登记显式清单为项目配方，不覆盖、不提交')
+            if name!='run':
+                sub.add_argument('files',type=Path,nargs='+' if name=='submit' else '*')
         elif name=='receipt':
-            sub.add_argument('batch',nargs='?')
+            group = sub.add_mutually_exclusive_group()
+            group.add_argument('batch',nargs='?')
+            group.add_argument('--work-key',help='按工作键查唯一批次；多批需指定编号')
+            sub.add_argument('--history',action='store_true',help='仅本机最近 128 批索引，非远端确认')
+            sub.add_argument('--endnote',type=Path,help='核对已有 Endnote 单任务 JSON 的作业号、档位和进度字段')
     a = parser.parse_args()
     if a.action == 'status':
         return status(a.json)
     if a.action == 'receipt':
+        if a.history or a.work_key is not None:
+            if a.history and (a.batch is not None or a.endnote):
+                raise ValueError('--history 只读本地索引，不能与批次号或 --endnote 混用')
+            rows = history(a.work_key)
+            if a.history:
+                if a.json:
+                    print(json.dumps(rows))
+                else:
+                    from datetime import datetime
+                    print('本地索引（不代表已接管）')
+                    for r in rows:
+                        stamp = datetime.fromtimestamp(r['recorded_ns']/1e9)
+                        print(f"{stamp:%m-%d %H:%M}  {r['batch']}  {r['tasks']} 项")
+                return 0
+            if len(rows)!=1:
+                raise ValueError('工作键无唯一记录，用 yun receipt --history 核对原批次，勿重投')
+            a.batch = rows[0]['batch']
         if a.batch is None and not pointer().exists():
             raise ValueError('本项目没有最近批次，请用 yun receipt 批次号')
         batch = a.batch if a.batch is not None else pointer().read_text('ascii').strip()
         if not BATCH.fullmatch(batch):
             raise ValueError('批次号应为 64 位小写十六进制')
         report = exchange('receipt',[batch])
+        if a.endnote:
+            report['binding'] = binding(report,a.endnote)
     else:
-        frozen, info = prepare(a.files)
+        if a.action=='check' and a.save and (not a.files or a.priority is not None):
+            raise ValueError('--save 仅登记显式清单路径，优先级写入清单或在 run 时指定')
+        frozen, info = prepare(getattr(a,'files',None) or project_plan(), a.priority)
+        if not a.json:
+            print('调度优先级：'+' · '.join(f'{k} × {v}' for k,v in sorted(info['priorities'].items())))
         if a.action == 'check':
+            if info['placeholder']:
+                print(json.dumps(info) if a.json else '本地不可提交：含占位发布摘要。未联网、未提交。')
+                return 2
+            if a.save:
+                register(a.files)
+                info['registered'] = True
+                if not a.json:
+                    print('已登记 .yun-run.json。确认任务后执行 yun run。')
             print(json.dumps(info) if a.json else
                   f"本地检查通过：{info['manifests']} 份清单，{info['tasks']} 个任务，候选机 {', '.join(info['targets'])}。未联网、未提交。")
-            if info['placeholder'] and not a.json:
-                print('示例含占位摘要，不能直接提交。')
             return 0
         if info['placeholder']:
             raise ValueError('示例占位摘要不能提交，请先验证实际发布文件')
@@ -192,7 +383,7 @@ def main():
                 path = Path(tmp)/str(i)
                 path.write_bytes(data)
                 paths.append(str(path))
-            report = exchange('enqueue',[*paths,'--confirm-target','workstation'])
+            report = exchange('enqueue',[*paths,'--confirm-target','workstation'], frozen)
     labels = {'accepted':'4090 已接管，尚未确认开工','submitted':'已交给 HQ，不代表完成',
               'admitting':'正在办理准入，不要重投','needs_review':'需要对账，不要重投'}
     state = report['state']
@@ -203,14 +394,18 @@ def main():
         if a.action=='receipt' or state=='needs_review':
             for row in report['jobs']:
                 print(f"  #{row['index']+1}  {row['state']}  HQ {row.get('hq_job_id','-')}")
-        if a.action=='submit':
-            print('在本项目查回执：yun receipt')
+        if 'binding' in report:
+            print('作业与档位匹配｜进度字段：'+('完整' if report['binding']['progress_fields']=='present' else '缺失或无效')+'，非验收')
+        if a.action in ('submit','run'):
+            print('查本批：yun receipt <上方批次号>')
+    if report.get('binding',{}).get('progress_fields')=='incomplete':
+        return 3
     return 0 if state in ('accepted','admitting','submitted') else 3
 
 
 if __name__=='__main__':
     try:
         sys.exit(main())
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error, RecursionError) as exc:
         print('Yun:',exc,file=sys.stderr)
         sys.exit(2)

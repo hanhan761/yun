@@ -6,9 +6,54 @@
 
 在项目目录运行 `yun submit a.json b.json`。可先用 `yun check a.json b.json` 离线验证格式、工作键和登记范围；它不检查远端环境、发布文件或历史工作键。示例 [queue-task.example.json](../assets/queue-task.example.json) 含占位摘要，不能原样提交。仅用于已经准备好的通用任务清单，不能代替项目生产者。
 
-- `yun receipt` 只读查询最近一次快捷提交。按最近的 .yun-pool.json 所在目录（否则当前目录）分开，在用户 ~/.config/yun/last-batch 只存批次号，不保存任务内容。并发提交保留各自返回的 ID，用 `yun receipt 批次号`，不依赖最近指针。
+
 - `yun status` 只查双机，候选任务可能重叠。加 --json 供程序读取；queue fleet 查看双机明细，独立超算适配器不在此包内。退出码 2 表示检查或回执异常，3 表示需对账；均不可据此自动重投。
 - 本机命令由已在 PATH 的用户 bin/yun.ps1 转发，不需要改 Profile。其他机器可直接用 Python 3 加技能 scripts/yun.py 的绝对路径代替 yun，或将 scripts/yun.ps1 放到自己的命令目录并按实际安装定位 Python 和技能。无需新服务。
+
+## 项目一键交接
+
+只用于获准使用共享池、没有独立生产者的通用清单。Agent 在项目目录首次登记，用户不必编辑 JSON：
+
+~~~powershell
+yun check a.json b.json --save   # 仅登记，不联网、不覆盖
+yun check                        # 重新预检当前文件
+yun run                          # 确认后只交接一次
+yun receipt --history            # 本机索引，不是接管证明
+yun receipt --work-key project/case/release
+yun status
+~~~
+
+- **首次登记**：最近的 .yun-pool.json 所在目录（没有则用当前目录）生成 .yun-run.json。只保存相对路径，不冻结文件内容；run 每次重读、验证并冻结本次输入。不得登记不受信任的配方。只提交一次用 yun submit a.json b.json，不需要登记。不要对同一批再执行 run。
+- **入口隔离**：不扫描目录、不执行本机配方命令。已有项目台账、工作键生产者或原 Endnote 绑定时，沿用原项目提交和收集入口。可用 {"mode":"producer"} 标记，阻止误用快捷提交。直接操作底层队列不依赖此标记。
+- **混合优先级**：Agent 在首次提交前选 priority_level 1/2/3，默认 P2。不能同时写旧 priority 权重。整批覆盖用 yun run --priority 1。接管不等于开工；接管待办按标记时间进入准入，HQ 调度时才使用权重，不能抢停运行任务。
+- **回执**：最近的项目标记（.yun-run.json 或 .yun-pool.json）确定索引范围。~/.config/yun/last-batch 保留原指针与每项目最近 128 个批次的时间、工作键指纹、清单/任务序号和档位，不保存原始工作键或命令。索引从升级后的快捷交接开始。并发时优先用显式批次号；同键多批次时用 yun receipt --history --work-key 工作键 筛选，再逐一用 yun receipt 批次号 只读对账。上传前即记号，断线或未找到记录均不能据此重投。
+- **排障**：status 分机显示 GPU 匹配、限机、执行器和依赖问题，另列协调机待准入及近期需对账批次。候选有重叠，不可相加。--json 查看原始遥测。老快照不能判断空闲。
+- **退出码**：check 仅验证本地输入和登记，不核实远端环境、历史认领或实际发布文件。占位摘要返回 2、local_ready=false。3 表示需对账或进度字段不完整；失败不自动重发。
+
+### 两种配方，任选一种
+
+已有清单时 --save 生成如下结构，清单必须在项目内：
+
+~~~json
+{"mode":"pool","manifests":["a.json","b.json"]}
+~~~
+
+批量同型算例也可共用 defaults。以下故意使用占位摘要；改为实际核验过的环境、输入、摘要、输出隔离和验收条件后才能提交。每行显式保留真实工作键；任务字段整体覆盖同名默认值，args 逐项追加到各候选机 argv，绝不拼 shell。
+
+~~~json
+{
+  "mode":"pool", "name":"scan",
+  "defaults":{
+    "cpus":4, "mem_mib":8192, "gpus":0,
+    "completion":{"kind":"verification","path":"result.json","field":"verified","equals":true},
+    "placements":[{"target":"workstation","cwd":"/srv/example","argv":["/usr/bin/python3","/srv/example/run.py"],"output_root":"/srv/runs","release_manifest":"/srv/example/release.json","release_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]
+  },
+  "tasks":[
+    {"id":"a","work_key":"scan/a/v1","priority_level":1,"args":["--case","a"]},
+    {"id":"b","work_key":"scan/b/v1","priority_level":3,"args":["--case","b"]}
+  ]
+}
+~~~
 
 ## 整批交接：不依赖提交智能体存活
 

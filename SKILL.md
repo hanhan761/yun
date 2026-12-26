@@ -1,28 +1,28 @@
 ---
 name: yun
-description: 管理已授权主机和科研计算。用于 yun/yunskills、共享队列提交与排障、Slurm、网站运维、Endnote 提醒与有限恢复、Google Drive 直连归档和找回。
+description: 管理已授权主机和科研计算。用于 yun/yunskills、一键交接、优先级、进度条、跨 Agent 排障、Slurm、网站运维、Endnote 提醒与有限恢复、Google Drive 直连归档和找回。
 ---
 
 # 云 · 计算、提醒与云盘
 
-用户调用 $yun、/yun 或 yunskills 时，先看当前项目规则、工作区和检查点。只做已授权的事；入口本身不是提交或变更授权。使用本技能 scripts/yun.py 的绝对路径，保留项目工作目录。下文 yun 是同一入口的 PowerShell 短命令。
+涉及计算调度、任务进度或用户调用 $yun、/yun、yunskills 时，先看当前项目规则、工作区和检查点。只做已授权的事；入口本身不是提交或变更授权。使用本技能 scripts/yun.py 的绝对路径，保留项目工作目录。下文 yun 是同一入口的 PowerShell 短命令。
 
-## 共享池：提交一次，凭回执核对
+## 共享池：一次交接，凭回执核对
 
-**先识别原生产者。** 已绑定项目台账、工作键、Endnote 或依赖同步 HQ 作业号时，沿用项目批量入口及 queue dispatch，不再走通用入口。不要把任意参数 JSON 当成通用清单。
+**先识别原生产者。** 已有项目台账、工作键生产者、Endnote 绑定或依赖同步 HQ 作业号时，沿用原项目批量入口及 queue dispatch，不走通用入口，不双投。不要把任意参数 JSON 当作通用清单。
 
-通用同池清单从项目目录执行：
+**通用项目由 Agent 准备。** 在项目目录核实规则、授权、输入、发布摘要、所有可用 placements、资源与许可证、输出隔离、稳定 work_key、completion、检查点。只在首次登记明确清单时用 yun check a.json b.json --save（本地写配方，不提交、不覆盖）；已有 .yun-run.json 先审阅，yun check 只做本地检查。已授权后执行其一：
 
 ~~~powershell
-yun submit a.json b.json   # 整批预检并交接；一份也可以
-yun receipt                # 本项目最近批次；并行操作时显式传批次号
-yun status                 # 双机负载、排队原因
+yun run                    # 已登记配方
+yun submit a.json b.json   # 或一次性清单，不和 run 重复用
 ~~~
 
-- 只想预检用 yun check a.json；不探测远端。submit 调用 queue enqueue ... --confirm-target workstation，4090 是协调机，不指定执行机。自动记下批次号；accepted 表示持久接管，不表示开工或完成。回执不明用 yun receipt 批次号，只读对账，不能猜测重投。
-- 一次交齐明确、就绪的独立任务。仅用 deps 表达真实前置；不等空位、上一任务、邮件或窗口，不另起调度器。需要隔离坏清单时用 queue ready a.json b.json --confirm-target workstation，不能重投已接收部分。
-- 生成清单、配资源或排障时读 [资源池](references/resource-pool.md)。核实项目允许的所有 placements、发布摘要、输入、输出隔离、CPU/GPU、内存、许可证和配额。保留稳定 work_key、completion、检查点和验收条件。维护命令不能绕过队列。用户无需手选硬件。
-- 诊断先分清依赖、机器限制、内存和忙碌执行器。双机候选数不可相加。详细数据用 queue fleet；用真实进程、独立进度、终态和产物分别核对开工与验收。失联不是停止，退出零不是科学验收。
+Agent 首次提交前定级：用户指定优先；P1 关键阻塞或硬截止，P2 常规默认，P3 可延后。整批 --priority 1；混批写 priority_level 1/2/3，不能混写旧 priority。仅真实前置用 deps；独立任务一次交齐，不等机器、邮件或前一算例。4090 接管、HQ 选机补位，不手抢、不另开调度器、不为调级重投。隔离无效清单用 queue ready，已接收部分绝不重发。
+
+- **交接**：保存批次号。yun receipt 批次号 只读对账；并发接手用 yun receipt --history 或 yun receipt --work-key 工作键，勿盲信最近指针。索引不等于接管，accepted 不等于开工，退出零不等于科学验收。回执不明先对账，不自动重发。
+- **排障**：yun status 先区分待准入、依赖、限机、容量、执行器，双机候选不相加。详细诊断用 queue fleet。失联不等于停止。生成清单、资源排障及项目模板见[资源池](references/resource-pool.md)。
+- **能量化就配 Endnote 进度条。** 原绑定持续带数值 yun_priority、已确认的 hq_job_id（必要时 hq_task_id）。从准备起明确单位、分母、独立证据，接手核对优先级与实际进度。只有自报就标未核验，无分母只报阶段和完成量；不按心跳或耗时估算，不另建任务或邮件，进度不替代验收。见[进度接入](references/endnote/workflow.md)。
 
 ## 按任务加载
 

@@ -40,14 +40,16 @@ def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments or arguments[0] in {"-h", "--help"}:
         print("Yun | 通用共享队列（已准备好的 JSON 清单）")
+        print("  yun run                   一键交接已登记的 .yun-run.json")
         print("  yun submit a.json b.json  一次提交给 4090 自动调度")
-        print("  yun check a.json          仅检查，不提交")
-        print("  yun receipt [批次号]      查本项目最近提交或指定批次")
+        print("  --priority 1|2|3          紧急 / 常规 / 不着急（提交或检查）")
+        print("  yun check [a.json ...]    仅预检；加 --save 登记明确清单")
+        print("  yun receipt [批次号]      查回执；--history 查本地历史，--work-key 按任务查")
         print("  yun status                查双机负载与排队原因")
         print("已有项目台账或 Endnote 绑定：走原项目入口，不要双投。")
         print("高级：yun {machine|workspace|notify|recover|drive|queue} ...")
         return 0
-    if arguments[0] in {"submit", "check", "receipt", "status"}:
+    if arguments[0] in {"run", "submit", "check", "receipt", "status"}:
         arguments = ["quick", *arguments]
     elif arguments[:2] == ["queue", "ready"]:
         arguments = ["ready", *arguments[2:]]

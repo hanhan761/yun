@@ -34,7 +34,38 @@ def absolute(value, name):
         raise ValueError(f"{name} must be an absolute Linux path")
     return value
 
-def validate(spec):
+# User-facing levels count down; the HQ scheduler picks larger integers first.
+PRIORITY_WEIGHTS = {1: 10000, 2: 10, 3: 0}
+
+def priority_level(weight):
+    return 1 if weight >= 10000 else 2 if weight >= 10 else 3
+
+def with_priorities(spec, override=None):
+    """Translate at the client boundary, not in signed remote adapters."""
+    if override is not None and (type(override) is not int or override not in PRIORITY_WEIGHTS):
+        raise ValueError("priority must be 1, 2 or 3")
+    if not isinstance(spec, dict) or not isinstance(spec.get("tasks"), list):
+        raise ValueError("expected a task manifest")
+    rows = []
+    for src in spec["tasks"]:
+        if not isinstance(src, dict):
+            raise ValueError("expected a task object")
+        task = dict(src)
+        if "priority_level" in task:
+            level = task.pop("priority_level")
+            if type(level) is not int or level not in PRIORITY_WEIGHTS:
+                raise ValueError("priority_level must be 1, 2 or 3")
+            if "priority" in task:
+                raise ValueError("use priority_level or legacy priority, not both")
+            task["priority"] = PRIORITY_WEIGHTS[level]
+        if override is not None:
+            task["priority"] = PRIORITY_WEIGHTS[override]
+        task.setdefault("priority", PRIORITY_WEIGHTS[2])
+        rows.append(task)
+    return dict(spec, tasks=rows)
+
+def validate(spec, priority=None):
+    spec = with_priorities(spec, priority)
     if spec.get("schema_version") != 1:
         raise ValueError("schema_version must be 1")
     if not isinstance(spec.get("name"), str) or not spec["name"].strip():
@@ -334,8 +365,8 @@ def toml_string(value):
     # Preserve supplementary Unicode code points; JSON surrogate escapes are not valid TOML.
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
-def compile_job(spec):
-    validate(spec)
+def compile_job(spec, priority=None):
+    spec = validate(spec, priority)
     indices = {task["id"]: n for n, task in enumerate(spec["tasks"])}
     digest = hashlib.sha256(canonical(spec).encode()).hexdigest()
     lines = ["name = " + toml_string(spec["name"] + "-" + digest[:12])]
@@ -390,6 +421,10 @@ def pool_policy(server_dir):
 def admitted_spec(spec, policy):
     import copy
     result = copy.deepcopy(validate(spec))
+    # Do not rewrite older wire manifests during server-side admission.
+    for original, task in zip(spec["tasks"], result["tasks"]):
+        if "priority" not in original and "priority_level" not in original:
+            task.pop("priority", None)
     if policy is None:
         return result
     for task in result["tasks"]:
@@ -550,7 +585,7 @@ def dispatch_wave(args):
     seen = set()
     targets = set()
     for path in [args.manifest, *args.additional]:
-        spec = validate(json.loads(path.read_text(encoding="utf-8-sig")))
+        spec = validate(json.loads(path.read_text(encoding="utf-8-sig")), getattr(args,"priority",None))
         for task in spec["tasks"]:
             key = work_fingerprint(task)
             if key in seen:
@@ -603,7 +638,7 @@ def intake(args):
     jobs, seen, targets = [], set(), set()
     if sending:
         for path in args.manifests:
-            spec = validate(json.loads(path.read_text(encoding="utf-8-sig")))
+            spec = validate(json.loads(path.read_text(encoding="utf-8-sig")), getattr(args,"priority",None))
             for task in spec["tasks"]:
                 if not task.get("work_key") or not task.get("completion"):
                     raise ValueError("managed intake requires work_key and completion")
@@ -686,6 +721,8 @@ def main(argv=None):
     compile_parser = subs.add_parser("compile", help="validate and compile; no network or jobs")
     compile_parser.add_argument("manifest", type=Path)
     compile_parser.add_argument("--output", type=Path, required=True)
+    for client in (enqueue, dispatch_parser, compile_parser):
+        client.add_argument("--priority", type=int, choices=(1,2,3), help="1 urgent, 2 normal, 3 background")
     submit_parser = subs.add_parser("submit", help="run on the Linux coordinator after staging")
     submit_parser.add_argument("manifest", type=Path)
     for sub in (submit_parser, subs.add_parser("status")):
@@ -709,7 +746,7 @@ def main(argv=None):
         if args.action == "dispatch":
             if args.additional:
                 return dispatch_wave(args)
-            spec = validate(json.loads(args.manifest.read_text(encoding="utf-8-sig")))
+            spec = validate(json.loads(args.manifest.read_text(encoding="utf-8-sig")), args.priority)
             targets = {p["target"] for task in spec["tasks"] for p in task["placements"]}
             args.pool = resolve_pool(args.pool, targets)
             return remote_entry(args, spec)
@@ -753,7 +790,7 @@ def main(argv=None):
         if args.action == "status":
             return hq_call(args, ["job", "list", "--all"])
         spec = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
-        compiled = compile_job(spec)
+        compiled = compile_job(spec, getattr(args, "priority", None))
         if args.action == "compile":
             args.output.write_text(compiled, encoding="utf-8", newline="\n")
             print(json.dumps({"state": "compiled", "tasks": len(spec["tasks"]),

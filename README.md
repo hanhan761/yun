@@ -44,7 +44,9 @@ python "$yun/scripts/yun.py" status
 
 ## 提交任务
 
-已有共享池和[任务清单](assets/queue-task.example.json)时，在**项目目录**运行：
+已登记项目直接运行 **`yun run`**。首次由 Agent 用 `yun check a.json b.json --save` 登记已准备的清单，只写项目配置，不提交、不覆盖。已有台账或 Endnote 绑定仍走原入口。[配方与模板](references/resource-pool.md#项目一键交接)。
+
+若只提交一次，不必登记。已有共享池和[任务清单](assets/queue-task.example.json)时，在**项目目录**运行：
 
 ~~~powershell
 yun check a.json b.json
@@ -53,11 +55,15 @@ yun receipt
 yun status
 ~~~
 
+**优先级由 Agent 决定。** P1 紧急（关键阻塞或临近截止），P2 常规（默认），P3 不着急（探索或补位）。同等资源先安排 P1；等不到合适资源时允许其他任务补位，不抢停。Endnote 看板展开「Yun 调度优先级」可看数量和子任务状态。
+
+整批紧急时用 `yun submit a.json b.json --priority 1` 代替上面的提交命令。混合批次把任务中的旧 `priority`（HQ 原始权重）换成 `"priority_level": 1`、`2` 或 `3`，不要同时写。命令行优先。
+
 | 命令 | 能确认什么 |
 | --- | --- |
-| `check` | 本地检查格式、工作键和登记范围，不联网、不提交。 |
+| `check` | 检查格式、工作键和登记范围，占位摘要返回 2。不联网、不提交。 |
 | `submit` | 一次交接一份或多份清单，返回批次号。真实依赖写入 `deps`。 |
-| `receipt` | 查本项目最近一次快捷提交。并行提交时用 `yun receipt 批次号`。 |
+| `receipt` | 本地历史用 `yun receipt --history`，按工作键用 `yun receipt --work-key 键`。并行提交优先用 `yun receipt 批次号`。 |
 | `status` | 查两台工作站的负载、运行数和等待原因。同一任务可能两边都能跑，候选数不要相加。 |
 
 示例 JSON 中的路径和发布摘要是占位值。请替换为已验证的环境、输入和验收条件。已有项目台账或 Endnote 绑定时，沿用项目原入口，**不要再投一遍**。

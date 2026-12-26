@@ -34,7 +34,7 @@ def improve_pack(rows, cores, memory, overhead):
     attempts=0
     for i in reversed(chosen):
         t,n,ram=rows[i]
-        if t.get('yielded'):continue
+        if t.get('yielded') or t.get('_protect'):continue
         for pos,j in enumerate(spare[:-1]):
             a,x,m=rows[j]
             for k in spare[pos+1:pos+65]:
@@ -253,6 +253,8 @@ def plan(cfg, snapshot, free, mem, now):
         if len(options)!=1:
             continue
         count,ram=options[0]['cpus'],options[0]['mem']
+        if '_reserve' in cfg and (t.get('priority',0)>=10000 or (ram>=8192 and now-t.get('ready_since',now)>=1800)):
+            t=dict(t,_protect=True,yielded=True)
         rows.append((t,count,ram))
     default=cfg['overhead_mib']
     micro=cfg.get('_micro',default)
@@ -264,6 +266,13 @@ def plan(cfg, snapshot, free, mem, now):
         deferred=[[rows[i][0]['job'],rows[i][0]['task']] for i in sorted(skipped)]
     else:
         selected,costs,changed=pack_costs(rows,len(free),mem,default,micro)
+    protected=[]
+    if '_reserve' in cfg:
+        if cfg.get('_one'):
+            selected=set(next(([i] for i,(_,n,r) in enumerate(rows)
+                               if r<=4096 and n<=len(free) and r+costs[i]<=mem),[]))
+            deferred=[]
+        selected,protected=protect_backfill(rows,selected,costs,len(free),mem,cfg['_reserve'],now)
     for i,(t,count,ram) in enumerate(rows):
         if i not in selected:
             continue
@@ -278,7 +287,7 @@ def plan(cfg, snapshot, free, mem, now):
                 missing_mib=max(0,ram+(micro if count==1 and ram<=1024 else default)-mem)))
     if dense:localize_slots(proposals,original_free)
     return dict(state='ready' if proposals else 'no_unserved_fit',slots=proposals,blocked=blocked,
-                packing_gain=int(changed),deferred=deferred)
+                packing_gain=int(changed),deferred=deferred,protected=protected)
 
 def physical(cpu):
     spec=Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list').read_text()
@@ -403,6 +412,133 @@ def inventory(cfg):
         free=distinct_cores(free,active)
     return free,min(budget,max(0,avail-cfg['reserve_mib']-growth)),active,avail
 
+def pressure_band(psi):
+    short,long=[max(float(psi[k][a]) for k in ('some','full')) for a in ('avg10','avg60')]
+    if any(not 0<=float(psi[k][a])<=100 for k in ('some','full') for a in ('avg10','avg60')):
+        return 'stop'
+    if short or long>.10:return 'stop'
+    return 'recover' if long else 'clear'
+
+
+def pressure_sample():
+    data={l.split()[0]:dict(p.split('=') for p in l.split()[1:]) for l in
+          Path('/proc/pressure/memory').read_text().splitlines()}
+    return pressure_band(data),int(data['some']['total'])
+
+
+def session_load(previous,elapsed):
+    """Account for non-HQ sessions. Do not treat an unrestricted mask as a reservation."""
+    from math import ceil
+    pins=set()
+    ticks={}
+    for f in Path('/proc').glob('[0-9]*/cgroup'):
+        try:
+            if f.stat().st_uid!=os.getuid():continue
+            group=f.read_text().strip().split('/')[-1]
+            if not (group.startswith('session-') and group.endswith('.scope')):continue
+            p=f.parent
+            stat=(p/'stat').read_text().rsplit(')',1)[1].split()
+            if stat[0]=='Z':continue
+            allowed=os.sched_getaffinity(int(p.name))
+            if 0<len(allowed)<=8:
+                pins.update(physical(cpu) for cpu in allowed)
+            else:
+                ticks[p.name+':'+stat[19]]=int(stat[11])+int(stat[12])
+        except (ProcessLookupError,FileNotFoundError,PermissionError):continue
+    delta=sum(max(0,v-previous.get(k,v)) for k,v in ticks.items())
+    unbound=delta/os.sysconf('SC_CLK_TCK')/elapsed if 0<elapsed<=20 else 0
+    return pins,ceil(unbound),ticks
+
+
+def protect_backfill(rows,selected,costs,free,mem,active,now):
+    # Do not rely on guessed walltimes. Preserve a feasible next release.
+    chosen=set(selected)
+    ranked=lambda i:(-rows[i][0].get('priority',0),rows[i][0].get('ready_since',now),i)
+    for j in sorted(set(range(len(rows)))-chosen,key=ranked):
+        t,n,ram=rows[j]
+        if t.get('priority',0)<10000 and (ram<8192 or now-t.get('ready_since',now)<1800):continue
+        need=ram+costs[j]
+        possible=[(w['charged_mib'],len(w['cores'])) for w in active
+                  if not w['gpu'] and w['charged_mib']+mem>=need and len(w['cores'])+free>=n]
+        if not possible:continue
+        released,threads=min(possible)
+        space,cores=mem+released-need,free+threads-n
+        for i in sorted(chosen,key=ranked):
+            _,count,size=rows[i]
+            if (ranked(i)>ranked(j) and rows[i][0].get('priority',0)<10000
+                    and (size+costs[i]>space or count>cores)):
+                chosen.remove(i)
+            else:
+                space-=size+costs[i];cores-=count
+        return chosen,[t['job'],t['task']]
+    return chosen,[]
+
+
+def balanced_tick(root,cfg,snap,free,base,active,avail,now,original,ordinary):
+    state=root/'balance-state.json'
+    boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    old=json.loads(state.read_bytes()) if state.exists() else {}
+    if old.get('boot')!=boot:old={}
+    dt=now-old.get('at',0)
+    fresh=0<dt<=20
+    band,stall=pressure_sample()
+    oom=int(dict(l.split() for l in Path('/proc/vmstat').read_text().splitlines())['oom_kill'])
+    pins,load,ticks=session_load(old.get('ticks',{}),dt)
+    safe=sorted(c for c in free if physical(c) not in pins)
+    allowed=set(safe[:max(0,len(safe)-load)])
+    if not fresh:allowed=set()
+    prior=old.get('stall',stall)
+    stable=fresh and band!='stop' and 0<=stall-prior<=dt*1000 and old.get('oom')==oom
+    streak=old.get('stable',0)+1 if stable else 0
+    failed=old.get('failed',False) or (old.get('oom',oom)!=oom)
+    test=dict(cfg,_reserve=active,_recover=band=='recover' and streak>=3 and now-old.get('last',0)>=30)
+    room=burst_budget(root,test,active,avail,base) if stable and streak>=3 and (band=='clear' or test['_recover']) else base
+    if band=='recover' and room>base:
+        # At most one new small slot; never displace a normal placement.
+        if plan(test,snap,allowed,base,now).get('slots'):room=base
+        else:test['_one']=True
+    candidate=plan(test,snap,allowed,room,now)
+    if candidate.get('state')=='stale':return original,ordinary
+    before=original.get('slots',[])
+    after=candidate['slots']
+    used=set(c for slot in after for c in slot['cpus'])
+    if not used<=allowed or len(used)!=sum(len(s['cpus']) for s in after) or sum(s['ram']+s['overhead_mib'] for s in after)>room:
+        raise ValueError('unsafe candidate')
+    since=old.get('since',now) if fresh else now
+    live=(old.get('live',False) or now-since>=1800) and not failed
+    stats=dict(mode='rollback' if failed else 'live' if live else 'shadow',band=band,
+               stable=streak,external_pins=sorted(pins),external_cores=load,
+               protected=candidate.get('protected',[]),candidate_mib=room,
+               old_slots=len(before),new_slots=len(after),shadow_seconds=int(now-since))
+    result=candidate if live else original
+    result['balance']=stats
+    # Record only bounded, non-sensitive decision evidence. A proposal is not a start.
+    stats['old_threads']=sum(len(s['cpus']) for s in before)
+    stats['new_threads']=sum(len(s['cpus']) for s in after)
+    current=dict(boot=boot,at=now,since=since,live=live,failed=failed,stable=streak,
+                 ticks=ticks,stall=stall,oom=oom,last=now if live and test.get('_one') and after else old.get('last',0))
+    for k,v in [('seconds',dt if fresh else 0),('extra',max(0,len(after)-len(before))),('held',max(0,len(before)-len(after)))]:
+        current[k]=old.get(k,0)+v
+    started=old.get('started') or (now if live else 0)
+    current['started']=started
+    if live:
+        ids={(s['job'],s['task']) for s in after}
+        ready={(t['job'],t['task']):t for t in snap['tasks'] if t.get('ready')}
+        waits=[now-t.get('ready_since',now) for t in ready.values() if t.get('priority',0)>=10000]
+        stats['p1_wait_s']=max([0]+[int(v) for v in waits])
+        for name,window in [('2h',7200),('24h',86400)]:
+            row=current[name]=old.get(name,{})
+            if now-started<=window and fresh:
+                for key,inc in [('seconds',dt),('proposed',len(ids)),('proposal_gain_core_s',dt*max(0,stats['new_threads']-stats['old_threads'])),('proposal_hold_core_s',dt*max(0,stats['old_threads']-stats['new_threads'])),('p1_wait_s',dt*bool(waits))]:
+                    row[key]=row.get(key,0)+inc
+    tmp=state.with_suffix('.tmp')
+    tmp.write_text(json.dumps(current));tmp.replace(state)
+    if live:
+        cfg.update(_recover=test['_recover'],_balanced=True)
+        return result,room
+    return result,ordinary
+
+
 def burst_room(cfg, base, available, charged, growth, limit):
     # This is an aggregate ceiling on all active CPU cgroups, NOT per tick.
     if (cfg.get('target')!='linux-new' or cfg.get('cpu_pool_mib')!=94208
@@ -429,7 +565,8 @@ def burst_budget(root,cfg,active,avail,base):
         if policy['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():return base
         psi={l.split()[0]:dict(p.split('=') for p in l.split()[1:]) for l in
              Path('/proc/pressure/memory').read_text().splitlines()}
-        if any(float(psi[k][a])!=0 for k in ('some','full') for a in ('avg10','avg60')):return base
+        band=pressure_band(psi)
+        if band=='stop' or (band=='recover' and not cfg.get('_recover')):return base
         state=Path.home()/'.local/state/yun-reconcile'
         summary=json.loads((state/'summary.json').read_bytes())
         if not 0<=time.time()-summary['at']<=180 or len(policy['leases'])!=2:return base
@@ -541,6 +678,11 @@ def tick(path,apply,shared_pool=False):
         base_mem=max(0,mem)
         if live:mem=burst_budget(root,cfg,active,avail,mem)
         result=plan(cfg,snap,free,mem,now)
+        if live and cfg['target']=='linux-new' and (root/'balance.enabled').is_file():
+            try:
+                result,mem=balanced_tick(root,cfg,snap,free,base_mem,active,avail,now,result,mem)
+            except (OSError,TypeError,ValueError,KeyError,IndexError,AttributeError,OverflowError):
+                result['balance']={'mode':'guard'}
         if live and idle_reserve(cfg,snap,active,result,avail):
             # Re-sample after telemetry. Never borrow for a second worker,
             # a smaller task, or an unknown scheduling class.
@@ -573,6 +715,8 @@ def tick(path,apply,shared_pool=False):
                 charged_cpu_mib=sum(w.get('charged_mib',w['ram']) for w in active if not w['gpu']),
                 reclaimed_mib=sum(w.get('reclaimed_mib',0) for w in active),
                 micro_overhead_mib=cfg['_micro'],blocked_count=len(result.get('blocked',[])))
+        if 'balance' in result:
+            result['capacity_reason']['balance']=result['balance']
         result.update(scope='shared_pool' if shared_pool else cfg['prefix'],at=now,host=cfg['hostname'],waiting=snap['waiting'],running=snap['running'],
                       gpu_waiting=snap['gpu_waiting'],active=active,free_mib=avail,addable_mib=mem,
                       free_cores=sorted(free),launched=[])
@@ -596,6 +740,13 @@ def tick(path,apply,shared_pool=False):
                         or not 0<=time.time()-snap['observed_at']<=cfg['max_age']):
                     result.update(state='burst_guard',slots=[],addable_mib=base_mem)
                     result['capacity_reason']['burst_available_mib']=0
+        if cfg.get('_balanced') and result.get('slots'):
+            try:
+                pins,_,_=session_load({},0)
+                if any(physical(c) in pins for slot in result['slots'] for c in slot['cpus']):
+                    result.update(state='external_guard',slots=[])
+            except (OSError,ValueError,IndexError):
+                result.update(state='external_guard',slots=[])
         # One locked inventory, disjoint CPU sets and cumulative RAM budget.
         for slot in result.get('slots',[]) if apply else ():
             ids=','.join(map(str,slot['cpus']))

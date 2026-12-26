@@ -405,6 +405,9 @@ def status(raw,detail=False):
                 print(f"  {key:>3}  CPU {row['cpu']}%  GPU {g}  Yun {row['yun_cores']}核  覆盖 {row['seconds']}秒  GPU占槽 {row['gpu_reserved_s']}秒")
             if cap:
                 print(f"  CPU池 已计费 {cap.get('charged_cpu_mib','—')}/{cap['pool_mib']} MiB  可增 {s['addable_mib']} MiB  失联槽保留 {s.get('lost_retained_mib',s.get('lost_worker_mib','—'))} MiB")
+                bal=cap.get('balance',{})
+                if bal:
+                    print(f"  调度 {bal.get('mode')}  压力 {bal.get('band','—')}  外部绑核 {len(bal.get('external_pins',[]))}  其他会话约 {bal.get('external_cores','—')} 核  原/新提案 {bal.get('old_slots','—')}/{bal.get('new_slots','—')}  保护 {bal.get('protected') or '—'}")
                 if cap.get('burst_used_mib') or cap.get('burst_available_mib'):
                     print(f"  弹性超额 已用 {cap.get('burst_used_mib',0)} MiB  还能借 {cap.get('burst_available_mib',0)} MiB（已计入可增）")
                 if cap.get('reclaimed_mib'):

@@ -144,3 +144,40 @@ class Burst(unittest.TestCase):
             for val in (None,'{}','[]','not json'):
                 if val:(root/'cpu-burst.json').write_text(val)
                 self.assertEqual(burst_budget(root,dict(target='linux-new'),[],80000,620),620)
+
+class Balanced(unittest.TestCase):
+    def test_pressure(self):
+        import yun_pool_elastic as e
+        for short,long,expected in [(0,0,'clear'),(0,.06,'recover'),(0,.1,'recover'),(0,.11,'stop'),(.01,.08,'stop'),(0,float('nan'),'stop')]:
+            self.assertEqual(e.pressure_band({k:dict(avg10=short,avg60=long) for k in ('some','full')}),expected)
+
+    def test_protection(self):
+        import yun_pool_elastic as e
+        a=[dict(gpu=False,cores=list(range(4)),charged_mib=20000)]
+        rows=[row(1,4,24576,10000),row(2,1,4096,10)]
+        pick,head=e.protect_backfill(rows,{1},[512,512],8,5200,a,0)
+        self.assertEqual((pick,head),(set(),[1,0]))
+        self.assertEqual(e.protect_backfill(rows,{1},[512,512],8,10000,a,0)[0],{1})
+        rows[0][0].update(priority=10,ready_since=1)
+        self.assertEqual(e.protect_backfill(rows,{1},[512,512],8,5200,a,1802)[0],set())
+
+    def test_shadow_and_recovery(self):
+        import yun_pool_elastic as e
+        import tempfile
+        from unittest.mock import patch
+        rows=[row(j,2,2048,10) for j in (1,2)]
+        cfg=dict(shared_pool=True,target='linux-new',overhead_mib=512,max_age=15)
+        with tempfile.TemporaryDirectory() as path,patch.object(e,'physical',side_effect=lambda i:i),patch.object(e,'session_load',return_value=({1},1,{})),patch.object(e,'pressure_sample',return_value=('recover',0)),patch.object(e,'burst_budget',return_value=6000),patch.object(e.Path,'read_text',autospec=True) as read:
+            read.side_effect=lambda p:'boot' if p.name=='boot_id' else 'oom_kill 0'
+            def tick(t):
+                snap=dict(observed_at=t,tasks=[x[0] for x in rows],workers=[])
+                return e.balanced_tick(Path(path),dict(cfg),snap,set(range(6)),0,[],80000,t,dict(slots=[]),0)[0]
+            for i in range(300):
+                r=tick(1000+i*6)
+                self.assertFalse(r['slots'])
+            r=tick(2800)
+            self.assertEqual(len(r['slots']),1)
+            self.assertNotIn(1,r['slots'][0]['cpus'])
+            self.assertFalse(tick(2806)['slots'])
+            read.side_effect=lambda p:'boot' if p.name=='boot_id' else 'oom_kill 1'
+            self.assertEqual(tick(2812)['balance']['mode'],'rollback')

@@ -415,6 +415,9 @@ def status(raw,detail=False):
                     elif phase=='rollback':
                         phase="回退 · OOM "+str(bal.get('oom_scope','未知'))
                     print(f"  调度 {phase}  压力 {bal.get('band','—')}  外部绑核 {len(bal.get('external_pins',[]))}  其他会话约 {bal.get('external_cores','—')} 核  原/新提案 {bal.get('old_slots','—')}/{bal.get('new_slots','—')}  保护 {bal.get('protected') or '—'}")
+                    proof=bal.get('memory_proof')
+                    if proof:
+                        print(f"  借额前核算  其他槽增长 {proof['growth_mib']} MiB  物理余量 {proof['physical_mib']} MiB  合同余量 {proof['contract_mib']} MiB")
                 if cap.get('burst_used_mib') or cap.get('burst_available_mib'):
                     print(f"  弹性超额 已用 {cap.get('burst_used_mib',0)} MiB  还能借 {cap.get('burst_available_mib',0)} MiB（已计入可增）")
                 if cap.get('reclaimed_mib'):

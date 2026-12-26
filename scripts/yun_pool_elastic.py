@@ -194,9 +194,23 @@ def preferred_order(task,host):
 
 
 def ready_order(snapshot,previous,now):
-    if not 0<=now-previous.get('observed_at',-100)<=20:return {}
-    return {str(t['job'])+'/'+str(t['task']):t.get('ready_since',previous['observed_at'])
-            for t in previous.get('tasks',[]) if t.get('ready')}
+    # Keep observed wait across a probe outage, never count missing time.
+    then=previous.get('observed_at',-100)
+    at=snapshot['observed_at']
+    if not 0<=now-at<=20 or not 0<=then<=at:return {}
+    def identity(t):
+        return (t['job'],t['task'],t.get('name'),t.get('requests'),t.get('priority'))
+    ready={(t['job'],t['task']):t for t in snapshot['tasks']
+           if t.get('ready') and t.get('state')=='waiting'}
+    out={}
+    for t in previous.get('tasks',[]):
+        key=t['job'],t['task']
+        if key not in ready or t.get('state')!='waiting' or not t.get('ready'):continue
+        start=t.get('ready_since',then)
+        if not 0<=start<=then or identity(t)!=identity(ready[key]):continue
+        if at-then>20 and not t.get('name'):continue
+        out['%s/%s'%key]=start+(at-then if at-then>20 else 0)
+    return out
 
 def plan(cfg, snapshot, free, mem, now):
     if not 0 <= now-snapshot['observed_at'] <= cfg['max_age']:
@@ -534,7 +548,7 @@ def balanced_tick(root,cfg,snap,free,base,active,avail,now,original,ordinary):
     # not accumulated evidence. Never activate from pre-upgrade live history.
     coverage=old.get('coverage',0)+(dt if fresh else 0)
     live=(old.get('live',False) or (fresh and coverage>=1800)) and not failed
-    stats=dict(oom_scope=scope,mode='rollback' if failed else 'live' if live else 'shadow',band=band,
+    stats=dict(memory_proof=test.get('_memory_proof') if stable and streak>=3 else None,oom_scope=scope,mode='rollback' if failed else 'live' if live else 'shadow',band=band,
                stable=streak,external_pins=sorted(pins),external_cores=load,
                protected=candidate.get('protected',[]),candidate_mib=room,
                old_slots=len(before),new_slots=len(after),shadow_seconds=int(coverage))
@@ -626,6 +640,8 @@ def burst_budget(root,cfg,active,avail,base):
             if g in donors:donors.remove(g)
             else:growth+=committed_growth(ram,g)
         if donors:return base
+        cfg['_memory_proof']=dict(growth_mib=growth,physical_mib=avail-cfg['reserve_mib']-growth-2048,
+                                  contract_mib=cfg['cpu_pool_mib']+policy['limit_mib']-charged)
         return burst_room(cfg,base,avail,charged,growth,policy['limit_mib'])
     except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):
         return base

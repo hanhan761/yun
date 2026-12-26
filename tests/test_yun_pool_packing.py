@@ -194,3 +194,14 @@ class OomAttribution(unittest.TestCase):
                 self.assertEqual(e.oom_scope(1,7,1),scope)
                 self.assertEqual(e.oom_scope(1,7,2),'unknown')
                 self.assertEqual(e.oom_scope(1,51,1),'unknown')
+
+class WaitCredit(unittest.TestCase):
+    def test_gap(self):
+        from yun_pool_elastic import ready_order
+        t=dict(job=3,task=0,name='abc',ready=True,state='waiting',ready_since=10)
+        old=dict(observed_at=100,tasks=[t])
+        new=dict(observed_at=200,tasks=[dict(t)])
+        self.assertEqual(ready_order(new,old,201),{'3/0':110})
+        self.assertEqual(ready_order(new,old,225),{})
+        for change in [dict(ready=False),dict(name='xyz'),dict(state='running'),dict(requests=[1])]:
+            self.assertEqual(ready_order(dict(new,tasks=[dict(t,**change)]),old,201),{})

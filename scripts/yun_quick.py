@@ -313,7 +313,7 @@ def exchange(action, args, frozen=()):
     raise ValueError(problem or f'未取得批次号，检查项目登记及连接（退出码 {rc}）')
 
 
-def status(raw):
+def status(raw,detail=False):
     from concurrent.futures import ThreadPoolExecutor
     from yun_pool_fleet import observe
     def read(target):
@@ -388,6 +388,24 @@ def status(raw):
         print(f"{label}  CPU {s['cpu_busy_percent']}%  GPU {s['gpu'].split(',')[0]}%  "
               f"运行 {cpu['running']+gpu['running']}  CPU 候选 {ready}  "
               + '，'.join(reasons))
+        usage=s.get('usage') or {}
+        window=usage.get('5m') or {}
+        if window.get('seconds',0)>=270:
+            if window['cpu']<40 and window['memory_blocked_s']>=240:
+                print('  近5分持续受内存约束')
+            if window['gpu_idle_ready_s']>=240:print('  GPU 有匹配待办但未分配，请核对执行器')
+            elif window['gpu_reserved_s']>=240 and window['gpu'] is not None and window['gpu']<20:
+                print('  GPU 已分配但负载低，核对准备、编译和回传')
+        if detail:
+            if not usage:print('  暂无有效历史采样')
+            for key,row in usage.items():
+                g='—' if row['gpu'] is None else str(row['gpu'])+'%'
+                print(f"  {key:>3}  CPU {row['cpu']}%  GPU {g}  Yun {row['yun_cores']}核  覆盖 {row['seconds']}秒  GPU占槽 {row['gpu_reserved_s']}秒")
+            if cap:
+                print(f"  CPU池 已计费 {cap.get('charged_cpu_mib','—')}/{cap['pool_mib']} MiB  可增 {s['addable_mib']} MiB  失联槽声明 {s.get('lost_worker_mib','—')} MiB")
+            if blocks:
+                b=min(blocks,key=lambda b:(b['missing_threads'],b['missing_mib']))
+                print(f"  最近可补 {b['job']}/{b['task']} 缺 {b['missing_threads']} 核、{b['missing_mib']} MiB")
     intake = samples['workstation'].get('intake') or {}
     if not raw:
         if intake.get('pending_batches'):
@@ -413,6 +431,7 @@ def main():
                        ('status','只读查看 3090 和 4090')]:
         sub = subs.add_parser(name,help=desc,description=desc)
         sub.add_argument('--json', action='store_true')
+        if name=='status':sub.add_argument('--detail',action='store_true',help='时段均值、采样覆盖与内存缺口')
         if name in ('run','submit','check'):
             sub.add_argument('--priority', type=int, choices=(1,2,3), help='整批：1 紧急，2 常规，3 不着急；省略则沿用清单')
             if name=='check':
@@ -427,7 +446,7 @@ def main():
             sub.add_argument('--endnote',type=Path,help='核对已有 Endnote 单任务 JSON 的作业号、档位和进度字段')
     a = parser.parse_args()
     if a.action == 'status':
-        return status(a.json)
+        return status(a.json,a.detail)
     if a.action == 'receipt':
         if a.history or a.work_key is not None:
             if a.history and (a.batch is not None or a.endnote):

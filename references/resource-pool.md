@@ -10,6 +10,10 @@
 - `yun status` 只查双机，候选任务可能重叠。加 --json 供程序读取；queue fleet 查看双机明细，独立超算适配器不在此包内。退出码 2 表示检查或回执异常，3 表示需对账；均不可据此自动重投。
 - 本机命令由已在 PATH 的用户 bin/yun.ps1 转发，不需要改 Profile。其他机器可直接用 Python 3 加技能 scripts/yun.py 的绝对路径代替 yun，或将 scripts/yun.ps1 放到自己的命令目录并按实际安装定位 Python 和技能。无需新服务。
 
+## 实际使用率
+
+yun status --detail 或 --json 查看 usage。采样来自原容量服务的可选 assets/yun-usage.conf 后置步骤，脚本放在池目录。每轮按主机 CPU 计数差、工作组 CPU 核秒和 GPU 采样汇总。窗口显示覆盖秒数，缺样不补零，GPU 占槽不等于运算。长窗口每分钟刷新，保留 24 小时原始记录与首次窗口快照。双机等优先级、等候同分钟的双候选任务交错选择；HQ 仍是唯一派发者。池目录创建 spread.disabled 退回单机原序。
+
 ## 微型补位
 
 不改变提交命令。只为新建的单核、至多 1024 MiB CPU 槽在常规装箱之外补位。保留全部原选项，按实际 cgroup 上限扣账。capacity.micro_overhead_mib 是当前可用微型开销，charged_cpu_mib 含额外开销，lost_worker_mib 是失联作业所在执行器去重后的声明量（已包含在总量中）。

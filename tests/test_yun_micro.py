@@ -33,7 +33,7 @@ class Micro(unittest.TestCase):
 
     def test_random(self):
         rng=random.Random(4255)
-        for _ in range(10000):
+        for _ in range(100000):
             rows=[row(i,rng.choice([1,1,2,4]),rng.choice([128,1024,2048,8192]),
                       rng.choice([10000,10,0])) for i in range(12)]
             rows.sort(key=lambda r:-r[0]['priority'])

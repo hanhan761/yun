@@ -115,6 +115,22 @@ def pack_costs(rows,cores,memory,default,micro):
         costs=reduced
     return chosen,costs,int(gain)+len(added)
 
+
+def preferred_order(task,host):
+    # Rank equal-priority alternatives oppositely on both hosts. No hard pin:
+    # a single available machine can still absorb the entire backlog.
+    names=('linux-new','workstation')
+    if host not in names or len(task['requests'])!=2:return 0
+    options=[demand(req) for req in task['requests']]
+    if not all(any(d and d.get(tag(h))==1 for d in options) for h in names):return 0
+    return int(names[(task['job']+task['task'])%2]!=host)
+
+
+def ready_order(snapshot,previous,now):
+    if not 0<=now-previous.get('observed_at',-100)<=20:return {}
+    return {str(t['job'])+'/'+str(t['task']):t.get('ready_since',previous['observed_at'])
+            for t in previous.get('tasks',[]) if t.get('ready')}
+
 def plan(cfg, snapshot, free, mem, now):
     if not 0 <= now-snapshot['observed_at'] <= cfg['max_age']:
         return {'state':'stale'}
@@ -154,7 +170,8 @@ def plan(cfg, snapshot, free, mem, now):
     blocked=[]
     host=tag(cfg['target'])
     ready=[t for t in snapshot['tasks'] if t['state']=='waiting' and t.get('ready',True)]
-    for t in sorted(ready,key=lambda t:(-t.get('priority',0),len(t['requests']),t['job'])):
+    for t in sorted(ready,key=lambda t:(-t.get('priority',0),len(t['requests']),
+            int(t.get('ready_since',0)//60),preferred_order(t,cfg['target']) if cfg.get('_spread') else 0,t['job'])):
         if consume(t,t['eligible_workers']):
             continue
         # Shared workers are still constrained by the exact local CPU
@@ -354,6 +371,15 @@ def tick(path,apply,shared_pool=False):
         free,mem,active,avail=inventory(cfg)
         cfg['_micro']=micro_budget(root,cfg,active) if live and cfg.get('lease_root') else cfg['overhead_mib']
         now=time.time()
+        if live and cfg.get('lease_root') and not (root/'spread.disabled').exists():
+            try:
+                previous=json.loads((root/'live-queue.json').read_bytes())
+                ages=ready_order(snap,previous,now)
+                for t in snap['tasks']:
+                    if t.get('ready'):
+                        t['ready_since']=ages.get(str(t['job'])+'/'+str(t['task']),snap['observed_at'])
+                cfg['_spread']=True
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):pass
         result=plan(cfg,snap,free,mem,now)
         if live and idle_reserve(cfg,snap,active,result,avail):
             # Re-sample after telemetry. Never borrow for a second worker,

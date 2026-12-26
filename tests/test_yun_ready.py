@@ -11,7 +11,7 @@ class Ready(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.paths=[Path(work.name)/str(i) for i in range(4)]
         for i,p in enumerate(self.paths):
-            job=spec()
+            job=spec();job['tasks'][0]['id']='case'+str(i)
             job['tasks'][0]['work_key']='demo/'+str(i)
             p.write_text(json.dumps(job))
     def test_conflict_blocks_both_not_other_dags(self):

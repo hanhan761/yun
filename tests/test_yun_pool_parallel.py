@@ -114,11 +114,13 @@ class Wave(unittest.TestCase):
             def send(command, **kw):
                 spec=json.loads(Path(command[command.index('dispatch')+1]).read_bytes())
                 barrier.wait(timeout=5)
-                return types.SimpleNamespace(returncode=int(spec['name']=='right'),stdout=spec['name'],stderr='')
+                return types.SimpleNamespace(returncode=int(spec['name']=='right'),stdout=json.dumps(dict(id=42,name=spec['name'])),stderr='')
             for path in paths:
                 spec=contract()
                 spec['name']=path.stem
-                for task in spec['tasks']:task['work_key']=path.stem+'/'+task['id']+'/v1'
+                for task in spec['tasks']:
+                    for p in task['placements']:p['output_root']+='/'+path.stem
+                    task['work_key']=path.stem+'/'+task['id']+'/v1'
                 path.write_text(json.dumps(spec))
             argv=['dispatch',*map(str,paths),'--pool','same.json','--confirm-target','workstation']
             stream=StringIO()
@@ -126,9 +128,16 @@ class Wave(unittest.TestCase):
                 self.assertEqual(queue.main(argv),2)
                 self.assertEqual(calls.call_count,2)
                 rows=[json.loads(line) for line in stream.getvalue().splitlines()]
-                self.assertEqual({r['receipt']:r['state'] for r in rows},
+                self.assertEqual({json.loads(r['receipt'])['name']:r['state'] for r in rows},
                                  {'left':'submitted','right':'reconcile_before_retry'})
+                self.assertEqual([r.get('hq_job_id') for r in rows if r['state']=='submitted'],[42])
                 paths[1].write_bytes(paths[0].read_bytes())
                 with self.assertRaises(ValueError):queue.dispatch_wave(types.SimpleNamespace(
                     manifest=paths[0],additional=paths[1:]))
                 self.assertEqual(calls.call_count,2)
+                paths[1].write_text(json.dumps(dict(spec,name='right')))
+                calls.side_effect=None
+                calls.return_value=types.SimpleNamespace(returncode=0,stdout='{"id":true}',stderr='')
+                self.assertEqual(queue.main(argv),2)
+                for line in stream.getvalue().splitlines()[-2:]:
+                    self.assertEqual(json.loads(line)['state'],'reconcile_before_retry')

@@ -2,6 +2,10 @@
   "version": 1,
   "description": "Explicit skill-source package; runtime leftovers are excluded, not deleted.",
   "files": [
+    "scripts/yun_reconcile.py",
+    "tests/test_yun_reconcile.py",
+    "assets/yun-reconcile.service",
+    "assets/yun-reconcile.timer",
     ".gitattributes",
     ".gitignore",
     "LICENSE",

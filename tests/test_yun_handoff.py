@@ -83,6 +83,7 @@ class Client(unittest.TestCase):
             files=[]
             for k in ['a','b']:
                 item=spec()
+                item['tasks'][0]['id']=k
                 item['tasks'][0]['work_key']='tests/'+k
                 path=root/k
                 path.write_text(json.dumps(item))
@@ -91,7 +92,7 @@ class Client(unittest.TestCase):
             def upload(args):
                 uploaded.append(Path(args.local).read_bytes())
                 return 0
-            with patch.object(yunctl,'verify_target',return_value={'platform':'linux'}), \
+            with patch.dict(os.environ,{'YUN_QUICK_PARENT':'1'}), patch.object(yunctl,'verify_target',return_value={'platform':'linux'}), \
                  patch.object(yunctl,'require_role'),patch.object(yunctl,'require_protected_confirmation'), \
                  patch.object(yunctl,'cmd_probe',return_value=0),patch.object(yunctl,'cmd_upload',side_effect=upload), \
                  patch.object(yunctl,'cmd_exec',return_value=0) as execute:

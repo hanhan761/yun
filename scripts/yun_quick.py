@@ -70,6 +70,7 @@ def prepare(paths, priority=None):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             source = '.yun-run.json' if isinstance(path,dict) else path
             raise ValueError(f'{source}: {exc}') from exc
+    queue.check_wave([json.loads(blob) for blob in frozen],allow_placeholder=True)
     pool = json.loads(queue.resolve_pool(None, targets).read_bytes())
     if pool['coordinator'] != 'workstation':
         raise ValueError('共享队列协调机不是 workstation')
@@ -200,13 +201,87 @@ def binding(report,path):
     return dict(hq_job_id=hq,priority=level,progress_fields='present' if complete else 'incomplete')
 
 
+def remote_claim(key):
+    # An old direct dispatch may have no batch. Verify the server claim by fingerprint.
+    import shlex, yunctl
+    node='workstation'
+    pool=json.loads(queue.resolve_pool(None,{node}).read_bytes())
+    if pool['coordinator']!=node:
+        raise ValueError('协调机不匹配')
+    target=yunctl.verify_target(node)
+    yunctl.require_role(target,'compute')
+    script="""import json,sys,pathlib,re,hashlib
+folder=pathlib.Path(sys.argv[1])/'yun-submissions'
+k=sys.argv[2]
+claim=folder/'work-claims'/(k+'.json')
+if not claim.exists():
+ print('{}');sys.exit()
+data=json.loads(claim.read_bytes())
+d=data['manifest_sha256']
+if not re.fullmatch('[0-9a-f]{64}',d):raise ValueError()
+receipt=json.loads((folder/(d+'.json')).read_bytes())
+if receipt['manifest_sha256']!=d:raise ValueError()
+matches=[i for i,t in enumerate(receipt['tasks']) if t['work_fingerprint']==k and t['task_id']==data['task_id']]
+if len(matches)!=1:raise ValueError()
+print(json.dumps(dict(manifest_sha256=d,task_index=matches[0],state=receipt['state'],source='claim')))
+"""
+    command=shlex.join(['python3','-B','-c',script,queue.absolute(pool['server_dir'],'server_dir'),queue.work_fingerprint({'work_key':key})])
+    r=yunctl.ssh_run(target,command,capture=True)
+    if r.returncode:
+        raise ValueError('协调端认领记录不可查，不能据此重投')
+    return json.loads(r.stdout)
+
+
+def repeat_batch(frozen,info):
+    pool=json.loads(queue.resolve_pool(None,set(info['targets'])).read_bytes())
+    jobs=[json.loads(b) for b in frozen]
+    batch=hashlib.sha256(queue.canonical(dict(adapter_sha256=pool['adapter_sha256'],jobs=jobs)).encode()).hexdigest()
+    if not index_path().exists():
+        return None
+    with closing(sqlite3.connect(index_path().as_uri()+'?mode=ro',uri=True)) as db:
+        if db.execute('SELECT 1 FROM batches WHERE batch=?',(batch,)).fetchone():
+            return batch
+        for j in jobs:
+            for t in j['tasks']:
+                if db.execute('SELECT 1 FROM tasks WHERE fingerprint=?',(queue.work_fingerprint(t),)).fetchone():
+                    raise ValueError('已有相同工作键的其他批次，先用 yun receipt --work-key '+t['work_key']+' 对账，未重投')
+    return None
+
+
+def valid_report(row,batch,frozen=()):
+    if not isinstance(row,dict) or row.get('batch')!=batch:
+        return False
+    jobs=row.get('jobs')
+    if not isinstance(jobs,list) or not jobs or (frozen and len(jobs)!=len(frozen)):
+        return False
+    ids=set()
+    for i,r in enumerate(jobs):
+        if not isinstance(r,dict) or type(r.get('index')) is not int or r['index']!=i:
+            return False
+        digest=r.get('original_manifest_sha256')
+        if not isinstance(digest,str) or not BATCH.fullmatch(digest):
+            return False
+        if frozen and digest!=hashlib.sha256(frozen[i]).hexdigest():
+            return False
+        if r.get('state')=='submitted':
+            job=r.get('hq_job_id')
+            if type(job) is not int or job<=0 or job in ids:
+                return False
+            ids.add(job)
+        elif r.get('state') not in ('pending','submitting','reconcile_before_retry') or 'hq_job_id' in r:
+            return False
+    states={r['state'] for r in jobs}
+    return {'accepted':states=={'pending'},'submitted':states=={'submitted'},
+            'admitting':True,'needs_review':'reconcile_before_retry' in states}.get(row.get('state'),False)
+
+
 def exchange(action, args, frozen=()):
     # Keep the original CLI, role checks, probe, adapter and admission lock.
     cmd = [sys.executable, '-X', 'utf8', '-B', str(Path(__file__).with_name('yun.py')),
            'queue', action, *args]
     batch = args[0] if action == 'receipt' else None
     with tempfile.TemporaryFile() as output:
-        with subprocess.Popen(cmd, stdout=output, stderr=subprocess.PIPE, text=True,
+        with subprocess.Popen(cmd, env=dict(os.environ,YUN_QUICK_PARENT="1"), stdout=output, stderr=subprocess.PIPE, text=True,
                               encoding='utf-8', errors='replace',
                               creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)) as proc:
             problem = ''
@@ -231,7 +306,7 @@ def exchange(action, args, frozen=()):
                 row = json.loads(line)
             except ValueError:
                 continue
-            if not rc and batch and row.get('batch') == batch and isinstance(row.get('jobs'),list) and row['jobs']:
+            if not rc and batch and valid_report(row,batch,frozen):
                 return row
     if batch:
         raise ValueError(f'回执未确认，不要重投。只读核对：yun receipt {batch} {problem}')
@@ -289,6 +364,19 @@ def status(raw):
                     reasons.append('GPU 有匹配候选，待调度')
                 if pressure.get('other_placements'):
                     reasons.append(f"GPU {pressure['other_placements']} 项限其他机器")
+        rec=s.get('reconcile')
+        if rec is None:
+            reasons.append('进程对账待更新')
+        else:
+            for key,value in rec.items():
+                if value in ('uncertain','lost_running','review'):
+                    reasons.append(key+' '+{'uncertain':'现场待核','lost_running':'计算中·调度失联','review':'结束待核'}[value])
+        cap=s.get('capacity') or {}
+        if cap and blocks:
+            reasons.append('内存可用/已承诺/可新增 %.1f/%.1f/%.1f GiB'%(
+                s['free_mib']/1024,cap['advertised_cpu_mib']/1024,max(0,s['addable_mib'])/1024))
+        ages=s.get('ready_seconds') or {}
+        levels=s.get('priority_counts')
         shared = (cpu['waiting_on_dependencies'], s.get('gpu_waiting'), gpu['waiting_on_dependencies'])
         print(f"{label}  CPU {s['cpu_busy_percent']}%  GPU {s['gpu'].split(',')[0]}%  "
               f"运行 {cpu['running']+gpu['running']}  候选 CPU 排队 {ready}  "
@@ -302,6 +390,8 @@ def status(raw):
         if intake.get('state')=='unavailable':
             print('接管记录暂不可查')
     if shared:
+        if levels:
+            print('就绪  '+'  '.join(f"P{k} {v['ready']}"+(f"（已观察等待 {ages[k]//60}分）" if ages.get(k,0)>=60 and v['ready'] else '') for k,v in levels.items()))
         waiting, gpu_count, dependent = shared
         print(f"共享池  CPU 等前置 {waiting}  GPU 排队 {gpu_count}（等前置 {dependent}）  双机候选有重叠，勿相加")
     return int(failed)
@@ -346,6 +436,14 @@ def main():
                         stamp = datetime.fromtimestamp(r['recorded_ns']/1e9)
                         print(f"{stamp:%m-%d %H:%M}  {r['batch']}  {r['tasks']} 项")
                 return 0
+            if not rows and a.work_key and not a.endnote:
+                try:
+                    claim=remote_claim(a.work_key)
+                except Exception as exc:
+                    raise ValueError('本机无记录，协调端无法确认，请查原台账，不要重投') from exc
+                if claim:
+                    print(json.dumps(claim) if a.json else '协调端已认领｜'+claim['state']+'｜原清单 '+claim['manifest_sha256']+'，按原生产者核对 HQ 编号')
+                    return 0 if claim['state']=='submitted' else 3
             if len(rows)!=1:
                 raise ValueError('工作键无唯一记录，用 yun receipt --history 核对原批次，勿重投')
             a.batch = rows[0]['batch']
@@ -377,13 +475,18 @@ def main():
             return 0
         if info['placeholder']:
             raise ValueError('示例占位摘要不能提交，请先验证实际发布文件')
-        with tempfile.TemporaryDirectory(prefix='yun-submit-') as tmp:
-            paths = []
-            for i, data in enumerate(frozen):
-                path = Path(tmp)/str(i)
-                path.write_bytes(data)
-                paths.append(str(path))
-            report = exchange('enqueue',[*paths,'--confirm-target','workstation'], frozen)
+        existing=repeat_batch(frozen,info) if a.action=='run' else None
+        if existing:
+            print('相同批次只读核对，未重新提交',file=sys.stderr)
+            report=exchange('receipt',[existing],frozen)
+        else:
+            with tempfile.TemporaryDirectory(prefix='yun-submit-') as tmp:
+                paths = []
+                for i, data in enumerate(frozen):
+                    path = Path(tmp)/str(i)
+                    path.write_bytes(data)
+                    paths.append(str(path))
+                report = exchange('enqueue',[*paths,'--confirm-target','workstation'], frozen)
     labels = {'accepted':'4090 已接管，尚未确认开工','submitted':'已交给 HQ，不代表完成',
               'admitting':'正在办理准入，不要重投','needs_review':'需要对账，不要重投'}
     state = report['state']

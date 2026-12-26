@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 STUB = """
-import sys, json, os
+import sys, json, os, hashlib
 from pathlib import Path
 from yun_queue import main
 class YunError(Exception): pass
@@ -33,7 +33,7 @@ def cmd_exec(a):
     if os.environ.get('LOST'): return 1
     batch=a.remote_command[-2 if a.write else -1]
     if os.environ.get('WRONG'): batch='f'*64
-    jobs=[dict(index=i,state='pending') for i in range(len(json.loads(Path('sent').read_bytes())['jobs']))]
+    jobs=[dict(index=i,state='pending',original_manifest_sha256=hashlib.sha256(json.dumps(j,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()) for i,j in enumerate(json.loads(Path('sent').read_bytes())['jobs'])]
     if os.environ.get('HQ')=='1':
         jobs[0].update(state='submitted',hq_job_id=18)
     print(json.dumps(dict(batch=batch,state='submitted' if jobs[0].get('hq_job_id') else 'accepted',jobs=jobs)))
@@ -61,6 +61,7 @@ class Quick(unittest.TestCase):
         for p in job['tasks'][0]['placements']:
             p['release_sha256']='a'*64
         for i, name in enumerate(('甲 1.json','b.json')):
+            job['tasks'][0]['id']='case'+str(i)
             job['tasks'][0]['work_key']='mock/test/'+str(i)
             (self.cwd/name).write_text(json.dumps(job),encoding='utf-8-sig')
 
@@ -241,6 +242,28 @@ def observe(host):
         self.cwd=self.cwd.parent
         self.cli('run')
         self.assertEqual(len(json.loads((self.cwd/'sent').read_bytes())['jobs']),2)
+        self.cli('run')
+        self.assertEqual((self.cwd/'calls').read_text().splitlines(),['True','False'])
+
+    def test_collision_and_bad_ack(self):
+        import importlib.util
+        sys.path.insert(0,str(ROOT/'scripts'))
+        try:
+            import yun_quick as q
+            item=json.loads((self.cwd/'b.json').read_bytes())
+            other=json.loads(json.dumps(item))
+            other['tasks'][0]['work_key']='example/other'
+            with self.assertRaises(ValueError):q.prepare([item,other])
+            batch='a'*64
+            row=dict(index=0,original_manifest_sha256='b'*64,state='submitted')
+            report=dict(batch=batch,state='submitted',jobs=[row])
+            self.assertFalse(q.valid_report(report,batch))
+            row.update(hq_job_id=42)
+            self.assertTrue(q.valid_report(report,batch))
+            self.assertFalse(q.valid_report(report,batch,[b'wrong']))
+            row.update(state='pending')
+            self.assertFalse(q.valid_report(report,batch))
+        finally:sys.path.pop(0)
 
     def test_concurrent_agents_lost_replies_are_both_indexed(self):
         from concurrent.futures import ThreadPoolExecutor

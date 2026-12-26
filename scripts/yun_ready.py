@@ -13,6 +13,7 @@ def partition(paths, allowed=None):
         try:
             data = path.read_bytes()
             job = queue.validate(json.loads(data.decode('utf-8-sig')))
+            queue.check_wave([job])
             keys = []
             for task in job['tasks']:
                 if not task.get('work_key') or not task.get('completion'):
@@ -20,9 +21,10 @@ def partition(paths, allowed=None):
                 if allowed is not None and any(p['target'] not in allowed for p in task['placements']):
                     raise ValueError('placement outside project')
                 keys.append(queue.work_fingerprint(task))
+                keys.extend(queue.output_keys(task))
             for key in keys:
                 if key in owners:
-                    blocked[i] = blocked[owners[key]] = 'conflicting work key'
+                    blocked[i] = blocked[owners[key]] = 'conflicting work key or output'
                 else:
                     owners[key] = i
             valid[i] = data

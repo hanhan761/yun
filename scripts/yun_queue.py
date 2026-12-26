@@ -594,6 +594,7 @@ def dispatch_wave(args):
             targets.update(p["target"] for p in task["placements"])
         jobs.append((path, canonical(spec)))
 
+    check_wave([json.loads(blob) for _,blob in jobs])
     args.pool = resolve_pool(args.pool, targets)
 
     def send(path, payload):
@@ -613,6 +614,14 @@ def dispatch_wave(args):
                 report.update(returncode=result.returncode, receipt=result.stdout)
                 if result.returncode:
                     report["diagnostic"] = result.stderr[-1200:]
+                else:
+                    try:
+                        job = json.loads(result.stdout)["id"]
+                        if type(job) is not int or job < 1:
+                            raise ValueError()
+                        report["hq_job_id"] = job
+                    except (ValueError, KeyError, TypeError):
+                        report.update(returncode=2, diagnostic="HQ receipt unclear; reconcile before retry")
         except (OSError, subprocess.SubprocessError) as exc:
             report.update(returncode=2, diagnostic=type(exc).__name__)
         report["state"] = "submitted" if not report["returncode"] else "reconcile_before_retry"
@@ -628,6 +637,26 @@ def dispatch_wave(args):
             print(json.dumps(report), flush=True)
             failed |= bool(report["returncode"])
     return 2 if failed else 0
+
+def output_keys(task):
+    import posixpath
+    if task["id"] in (".",".."):
+        raise ValueError("invalid task output id")
+    for p in task["placements"]:
+        yield (p["target"],posixpath.normpath("/"+p["output_root"].lstrip("/")+"/"+task["id"]))
+
+
+def check_wave(jobs, allow_placeholder=False):
+    outputs = set()
+    for job in jobs:
+        for task in job["tasks"]:
+            if not allow_placeholder and any(p["release_sha256"]=="0"*64 for p in task["placements"]):
+                raise ValueError("placeholder release digest")
+            for key in output_keys(task):
+                if key in outputs:
+                    raise ValueError("conflicting task output directory: "+task["id"])
+                outputs.add(key)
+
 
 def intake(args):
     """Persist a complete set of independent DAGs with one upload and one acknowledgement."""
@@ -648,6 +677,7 @@ def intake(args):
                 seen.add(identity)
                 targets.update(p["target"] for p in task["placements"])
             jobs.append(spec)
+        check_wave(jobs)
         for parent in (Path.cwd(), *Path.cwd().parents):
             marker = parent / ".yun-pool.json"
             if marker.exists():
@@ -680,6 +710,13 @@ def intake(args):
             blob = canonical(dict(adapter_sha256=pool["adapter_sha256"], jobs=jobs)).encode()
             key = hashlib.sha256(blob).hexdigest()
             print("Yun batch (not yet acknowledged): " + key, file=sys.stderr, flush=True)
+            if os.environ.get("YUN_QUICK_PARENT") != "1":
+                try:
+                    import yun_quick
+                    yun_quick.remember(key)
+                    yun_quick.save_index(key,[canonical(job).encode() for job in jobs])
+                except Exception:
+                    print("Yun: local index unavailable; keep the original batch",file=sys.stderr)
             token = uuid.uuid4().hex
             with tempfile.TemporaryDirectory(prefix="yun-intake-") as tmp:
                 path = Path(tmp) / "upload.json"
@@ -747,6 +784,7 @@ def main(argv=None):
             if args.additional:
                 return dispatch_wave(args)
             spec = validate(json.loads(args.manifest.read_text(encoding="utf-8-sig")), args.priority)
+            check_wave([spec])
             targets = {p["target"] for task in spec["tasks"] for p in task["placements"]}
             args.pool = resolve_pool(args.pool, targets)
             return remote_entry(args, spec)

@@ -10,6 +10,14 @@
 - `yun status` 只查双机，候选任务可能重叠。加 --json 供程序读取；queue fleet 查看双机明细，独立超算适配器不在此包内。退出码 2 表示检查或回执异常，3 表示需对账；均不可据此自动重投。
 - 本机命令由已在 PATH 的用户 bin/yun.ps1 转发，不需要改 Profile。其他机器可直接用 Python 3 加技能 scripts/yun.py 的绝对路径代替 yun，或将 scripts/yun.ps1 放到自己的命令目录并按实际安装定位 Python 和技能。无需新服务。
 
+## 失联对账
+
+yun status 中 P1–P3 按共享队列计数，等待时间从首次连续观察就绪算起，不是提交时长。内存可用不等于可新增额度。
+
+已配置共享池的执行机用用户级 yun-reconcile.timer 每分钟核对一次。脚本安装到 ~/.local/share/yun/reconcile/yun_reconcile.py，配置见 assets/yun-reconcile.*，读取 ~/.local/state/yun-hq/jaxfem-elastic-84。只写 ~/.local/state/yun-reconcile，最多保留 128 条结束记录。不操作 HQ、作业锁或原台账。
+
+yun status --json 的 reconcile 按 job/task/instance 列出：lost_running 保持计算，uncertain 现场待核，review 交 Agent 核查，verification_passed / verified_by_contract 仅表示相应原合同证据通过。缺测不要推断空闲。重复 run 按本地批次和工作键查账；索引缺失时先查原回执，旧 dispatch 的 claim 不等于成功。并行 dispatch 返回不清时逐份核对，勿整批重发。
+
 ## 项目一键交接
 
 只用于获准使用共享池、没有独立生产者的通用清单。Agent 在项目目录首次登记，用户不必编辑 JSON：

@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Yun processes independently of HQ admission
+[Timer]
+OnActiveSec=3s
+OnUnitActiveSec=60s
+AccuracySec=2s
+[Install]
+WantedBy=timers.target

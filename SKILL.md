@@ -24,6 +24,8 @@ Agent 首次提交前定级：用户指定优先；P1 关键阻塞或硬截止�
 - **排障**：yun status 先区分待准入、依赖、限机、容量、执行器，双机候选不相加。详细诊断用 queue fleet。失联不等于停止。生成清单、资源排障及项目模板见[资源池](references/resource-pool.md)。
 - **能量化就配 Endnote 进度条。** 原绑定持续带数值 yun_priority、已确认的 hq_job_id（必要时 hq_task_id）。从准备起明确单位、分母、独立证据，接手核对优先级与实际进度。只有自报就标未核验，无分母只报阶段和完成量；不按心跳或耗时估算，不另建任务或邮件，进度不替代验收。见[进度接入](references/endnote/workflow.md)。
 
+- **失联保护**：HQ 报失败但现场在算，保留原锁、预留与验收条件，不停、不重投。用 yun status --json 查 reconcile；review 或证据矛盾交 Agent 查原台账。重复 run 命中本地同批索引只读查账；旧 dispatch 的认领不等于 HQ 确认。
+
 ## 按任务加载
 
 共享队列之外，先查 [目标、授权及分支索引](references/operations.md) 对应章节，再读所需专题。不要为一项任务巡检无关机器。

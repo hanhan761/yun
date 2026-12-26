@@ -148,7 +148,9 @@ def save_index(batch, frozen):
     import time
     rows = [(batch, queue.work_fingerprint(t), i, j, queue.priority_level(t['priority']))
             for i,blob in enumerate(frozen) for j,t in enumerate(json.loads(blob)['tasks'])]
+    index_path().parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     with closing(sqlite3.connect(index_path(),timeout=4)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS batches(batch TEXT PRIMARY KEY, stamp INTEGER)')
         db.execute('CREATE TABLE IF NOT EXISTS tasks(batch TEXT, fingerprint TEXT, job INTEGER, task INTEGER, level INTEGER, PRIMARY KEY(batch,fingerprint))')
         db.execute('CREATE INDEX IF NOT EXISTS lookup ON tasks(fingerprint)')
@@ -291,8 +293,8 @@ def exchange(action, args, frozen=()):
                     batch = match[1]
                     print('批次号：'+batch, file=sys.stderr, flush=True)
                     try:
-                        remember(batch)
                         save_index(batch, frozen)
+                        remember(batch)
                     except (OSError,sqlite3.Error):
                         print('无法保存本地索引，请保留批次号。', file=sys.stderr)
                 elif line.startswith('ERROR:'):
@@ -402,7 +404,9 @@ def status(raw,detail=False):
                 g='—' if row['gpu'] is None else str(row['gpu'])+'%'
                 print(f"  {key:>3}  CPU {row['cpu']}%  GPU {g}  Yun {row['yun_cores']}核  覆盖 {row['seconds']}秒  GPU占槽 {row['gpu_reserved_s']}秒")
             if cap:
-                print(f"  CPU池 已计费 {cap.get('charged_cpu_mib','—')}/{cap['pool_mib']} MiB  可增 {s['addable_mib']} MiB  失联槽声明 {s.get('lost_worker_mib','—')} MiB")
+                print(f"  CPU池 已计费 {cap.get('charged_cpu_mib','—')}/{cap['pool_mib']} MiB  可增 {s['addable_mib']} MiB  失联槽保留 {s.get('lost_retained_mib',s.get('lost_worker_mib','—'))} MiB")
+                if cap.get('reclaimed_mib'):
+                    print(f"  已回收旧槽空额 {cap['reclaimed_mib']/1024:g} GiB（已计入预算）")
             if blocks:
                 b=min(blocks,key=lambda b:(b['missing_threads'],b['missing_mib']))
                 print(f"  最近可补 {b['job']}/{b['task']} 缺 {b['missing_threads']} 核、{b['missing_mib']} MiB")

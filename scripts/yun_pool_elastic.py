@@ -262,6 +262,24 @@ def committed_growth(limit,group):
     except (KeyError,ValueError,OSError):
         return limit
 
+
+def retired_charge(group,proc,advertised,overhead,limit):
+    """Discount only kernel-enforced, attested, finish-only CPU leases."""
+    full=max(advertised+overhead,limit)
+    if limit>=advertised+overhead:return full
+    try:
+        unit=group.name
+        stem=unit.removeprefix('yun-elastic-').removesuffix('.service')
+        if not stem.startswith('worker-') or not stem[7:].isdigit():return full
+        proof=json.loads((Path(__file__).parent/stem/'finish-only.json').read_bytes())
+        ticks=(proc/'stat').read_text().rsplit(')',1)[1].split()[19]
+        if (proof['unit']==unit and proof['pid']==int(proc.name) and proof['ticks']==ticks
+                and proof['advertised']==advertised and proof['limit']==limit
+                and 0<proof['contract']<=limit-overhead and proof['finish_only'] is True):
+            return limit
+    except (OSError,ValueError,TypeError,KeyError,IndexError):pass
+    return full
+
 def inventory(cfg):
     free=set(cfg['cores']) & os.sched_getaffinity(0)
     growth=0
@@ -294,7 +312,7 @@ def inventory(cfg):
                                 fault=limit<ram+96 or any(int(events[k]) for k in ('max','oom','oom_kill'))
                                 charged=max(ram+96,limit)
                             else:
-                                charged=max(charged,limit)
+                                charged=retired_charge(group,f.parent,ram,cfg['overhead_mib'],limit)
                             if cfg.get('idle_reserve_mib') and ram>=32768:
                                 extra=committed_growth(charged,group)
                     except (OSError,StopIteration,ValueError,KeyError):
@@ -303,7 +321,7 @@ def inventory(cfg):
                     budget-=charged-ram
                     if cfg.get('idle_reserve_mib') and ram>=32768:
                         growth+=charged if extra is None else extra
-            active.append(dict(pid=int(f.parent.name),cores=sorted(ids),ram=ram,gpu=gpu,charged_mib=charged,micro_fault=fault))
+            active.append(dict(pid=int(f.parent.name),cores=sorted(ids),ram=ram,gpu=gpu,charged_mib=charged,reclaimed_mib=0 if gpu else max(0,ram+cfg['overhead_mib']-charged) if charged<ram else 0,micro_fault=fault))
         except FileNotFoundError:continue
     avail=int(next(s.split()[1] for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemAvailable:')))//1024
     if cfg.get('lease_root'):
@@ -405,6 +423,7 @@ def tick(path,apply,shared_pool=False):
                 advertised_cpu_mib=sum(w['ram'] for w in active if not w['gpu']),
                 available_after_reserve_mib=avail-cfg['reserve_mib'],
                 charged_cpu_mib=sum(w.get('charged_mib',w['ram']) for w in active if not w['gpu']),
+                reclaimed_mib=sum(w.get('reclaimed_mib',0) for w in active),
                 micro_overhead_mib=cfg['_micro'],blocked_count=len(result.get('blocked',[])))
         result.update(scope='shared_pool' if shared_pool else cfg['prefix'],at=now,host=cfg['hostname'],waiting=snap['waiting'],running=snap['running'],
                       gpu_waiting=snap['gpu_waiting'],active=active,free_mib=avail,addable_mib=mem,

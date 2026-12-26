@@ -20,6 +20,10 @@ yun status --detail 或 --json 查看 usage。采样来自原容量服务的可�
 
 默认 512 MiB。授权隔离环境运行 tests/integration_yun_micro.py pool.json，至少 20 次，额外峰值两倍加 16、向上对齐 16，限 96–512 MiB。仅复验通过后在池私有目录 micro.json 写入 samples、extra_mib 和本机 signature(cfg)。机器重启、版本不匹配或内存压力时恢复默认。micro.disabled 禁用新策略，复核后才可重新启用；不重启运行中的 worker。
 
+## 旧执行器剩余内存
+
+仅维护时对已核准的单实例运行 scripts/yun_trim.py 作业/任务/实例，默认只读。--apply 仅对已停止接单、HQ 确认为 lost 且唯一 never-restart CPU 任务仍运行的旧槽回收超出原合同的空额。保留执行器开销、原锁、绑核、任务申请和退出核验。内核硬上限读回与进程身份均匹配才减记，capacity.reclaimed_mib 仅统计仍在现场的回收额。不要在补位后单独恢复旧上限。
+
 ## 失联对账
 
 yun status 中 P1–P3 按共享队列计数，等待时间从首次连续观察就绪算起，不是提交时长。内存可用不等于可新增额度。

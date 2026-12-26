@@ -21,3 +21,15 @@ class Usage(unittest.TestCase):
         tasks[0]['priority']=10000
         self.assertEqual(pick('linux-new'),pick('workstation'))
         self.assertFalse(ready_order(snap,snap,80))
+
+    def test_outcomes(self):
+        import yun_pool_fleet as fleet
+        from unittest.mock import patch
+        import json
+        rows=[dict(state=state,finished_at='2026-01-01T00:00:00.000000000Z')
+              for state in ('finished','failed','aborted')]
+        with patch('subprocess.check_output',side_effect=[json.dumps([dict(id=2,task_count=4)]),
+                json.dumps({'2':rows+[dict(state='running')]})]):
+            res=fleet.hq_counts(dict(hq='hq',client_dir='x'),1767226000)
+        self.assertEqual(res['windows']['5m']['finished'],0)
+        self.assertEqual(res['windows']['30m'],dict(finished=1,failed=1,cancelled=0))

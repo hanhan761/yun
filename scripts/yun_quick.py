@@ -318,7 +318,7 @@ def status(raw,detail=False):
     from yun_pool_fleet import observe
     def read(target):
         try:
-            return observe(target)
+            return observe(target,counts=True) if detail else observe(target)
         except Exception as exc:
             return dict(error=type(exc).__name__)
     hosts = ['linux-new','workstation']
@@ -406,6 +406,12 @@ def status(raw,detail=False):
             if blocks:
                 b=min(blocks,key=lambda b:(b['missing_threads'],b['missing_mib']))
                 print(f"  最近可补 {b['job']}/{b['task']} 缺 {b['missing_threads']} 核、{b['missing_mib']} MiB")
+    if detail and not raw:
+        report=samples['workstation'].get('hq_results')
+        if report:
+            print('HQ 留存记录 · 完成/失败（非科学验收）'+(' · 部分' if report['partial'] else ''))
+            print('  '.join(f"{k} {r['finished']}/{r['failed']}" for k,r in report['windows'].items()))
+        else:print('HQ 终态统计暂不可查')
     intake = samples['workstation'].get('intake') or {}
     if not raw:
         if intake.get('pending_batches'):

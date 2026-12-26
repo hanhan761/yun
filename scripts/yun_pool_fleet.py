@@ -170,7 +170,37 @@ def intake_status(root,now):
                 recent_review=review,review_window=len(recent))
 
 
-def observe(target):
+def hq_counts(cfg,now):
+    """Bounded read of retained HQ history; never infer success from disappearance."""
+    import json,subprocess,datetime,re
+    def query(*args):
+        return json.loads(subprocess.check_output([cfg['hq'],'--server-dir',cfg['client_dir'],
+            '--output-mode=json',*args],stderr=subprocess.DEVNULL,timeout=2))
+    jobs=query('job','list','--all')
+    ids=[]
+    total=0
+    for job in sorted(jobs,key=lambda j:j['id'],reverse=True):
+        if total+job['task_count']>1500 or len(ids)>=800:break
+        ids.append(str(job['id']))
+        total+=job['task_count']
+    if not ids:return None
+    tasks=query('task','list',','.join(ids))
+    result={}
+    for label,seconds in [('5m',300),('30m',1800),('2h',7200),('24h',86400)]:
+        counts=dict(finished=0,failed=0,cancelled=0)
+        for rows in tasks.values():
+            for row in rows:
+                stamp=row.get('finished_at')
+                if not stamp:continue
+                stamp=re.sub(r'(\.\d{6})\d+',r'\1',stamp)
+                end=datetime.datetime.fromisoformat(stamp.replace('Z','+00:00')).timestamp()
+                state=row['state']
+                if 0<=now-end<seconds and state in counts:counts[state]+=1
+        result[label]=counts
+    return dict(windows=result,retained_jobs=len(tasks),partial=len(tasks)!=len(jobs))
+
+
+def observe(target,counts=False):
     import shlex,yunctl
     if target not in ('linux-new','workstation'):
         import yun_v100
@@ -183,7 +213,7 @@ def observe(target):
     if target not in ('linux-new','workstation'):raise ValueError('unregistered fleet node')
     t=yunctl.verify_target(target)
     import inspect
-    code="import hashlib\n"+inspect.getsource(queue_pressure)+inspect.getsource(intake_status)+"\ntarget="+repr(target)+"\n"
+    code="import hashlib\n"+inspect.getsource(queue_pressure)+inspect.getsource(intake_status)+inspect.getsource(hq_counts)+"\ncounts="+repr(counts)+"\n"+"\ntarget="+repr(target)+"\n"
     code+="""import json,pathlib,time,subprocess
 def cpu():
     vals=[int(x) for x in pathlib.Path('/proc/stat').read_text().splitlines()[0].split()[1:9]]
@@ -202,6 +232,10 @@ intake=None
 if target=='workstation':
     try:intake=intake_status(pathlib.Path(cfg['client_dir']).parent/'yun-handoff',time.time())
     except (OSError,ValueError,KeyError,TypeError):intake={'state':'unavailable'}
+results=None
+if target=='workstation' and counts:
+    try:results=hq_counts(cfg,time.time())
+    except Exception:pass
 pressure=queue_pressure(s,x['host'],target,time.time(),15 if live else cfg['max_age'])
 try:
     units=subprocess.check_output(['systemctl','--user','list-units','--all','--no-legend','--plain',
@@ -269,7 +303,7 @@ try:
     history=json.loads((p/'usage.json').read_bytes())
     if 0<=time.time()-history['at']<=30:usage=history['windows']
 except (OSError,KeyError,TypeError,ValueError):pass
-print(json.dumps(dict(usage=usage,reconcile=reconcile,lost_worker_mib=lost_mib,ready_seconds=state.get('ready_seconds') if reconcile is not None else None,priority_counts=levels,capacity=x.get('capacity_reason'),slot_peaks_mib=x.get('slot_peaks_mib'),worker_memory=memory,utilization_checks=flags,intake=intake,source=x.get('source','legacy'),expansion_blocked=x.get('blocked',[])[:32],cpu_busy_percent=busy,queue_pressure=pressure,service_faults=faults,state=x['state'],scope=x.get('scope','legacy'),age=int(time.time()-x['at']),
+print(json.dumps(dict(hq_results=results,usage=usage,reconcile=reconcile,lost_worker_mib=lost_mib,ready_seconds=state.get('ready_seconds') if reconcile is not None else None,priority_counts=levels,capacity=x.get('capacity_reason'),slot_peaks_mib=x.get('slot_peaks_mib'),worker_memory=memory,utilization_checks=flags,intake=intake,source=x.get('source','legacy'),expansion_blocked=x.get('blocked',[])[:32],cpu_busy_percent=busy,queue_pressure=pressure,service_faults=faults,state=x['state'],scope=x.get('scope','legacy'),age=int(time.time()-x['at']),
     free_mib=x['free_mib'],gpu=gpu.strip(),gpu_waiting=s['gpu_waiting'],
     ready_gpu_waiting=s.get('ready_gpu_waiting'),snapshot_age=int(time.time()-s['observed_at']),
     local_ready_gpu=sum(1 for t in s['tasks'] if t['gpus'] and t.get('ready')

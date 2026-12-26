@@ -181,3 +181,16 @@ class Balanced(unittest.TestCase):
             self.assertFalse(tick(2806)['slots'])
             read.side_effect=lambda p:'boot' if p.name=='boot_id' else 'oom_kill 1'
             self.assertEqual(tick(2812)['balance']['mode'],'rollback')
+
+class OomAttribution(unittest.TestCase):
+    def test_kernel_evidence(self):
+        import json,types
+        import yun_pool_elastic as e
+        from unittest.mock import patch
+        group='/user.slice/user-1000.slice/user@1000.service/app.slice/'
+        with patch.object(e.os,'getuid',return_value=1000,create=True),patch.object(e.subprocess,'run') as call:
+            for message,scope in [('constraint=CONSTRAINT_NONE,','system'),('constraint=CONSTRAINT_MEMCG,oom_memcg='+group+'yun-fatigue-hq-worker.service,','gpu'),('constraint=CONSTRAINT_MEMCG,oom_memcg='+group+'yun-elastic-worker-123.service,','cpu')]:
+                call.return_value=types.SimpleNamespace(stdout=json.dumps(dict(MESSAGE='oom-kill:'+message)))
+                self.assertEqual(e.oom_scope(1,7,1),scope)
+                self.assertEqual(e.oom_scope(1,7,2),'unknown')
+                self.assertEqual(e.oom_scope(1,51,1),'unknown')

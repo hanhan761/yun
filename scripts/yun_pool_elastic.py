@@ -474,6 +474,28 @@ def protect_backfill(rows,selected,costs,free,mem,active,now):
     return chosen,[]
 
 
+def oom_scope(previous, now, count):
+    """Only positively attributed GPU-local kills may recover automatically."""
+    if not (0 < now-previous <= 20 and count > 0):
+        return 'unknown'
+    try:
+        log=subprocess.run(['journalctl','-k','--since=@%.6f'%previous,
+            '--until=@%.6f'%now,'--grep=oom-kill:','--no-pager','-o','json'],
+            timeout=2,capture_output=True,text=True,check=True)
+        rows=[json.loads(line)['MESSAGE'] for line in log.stdout.splitlines()]
+        if len(rows)!=count:return 'unknown'
+        gpu='/user.slice/user-%d.slice/user@%d.service/app.slice/yun-fatigue-hq-worker.service'%(os.getuid(),os.getuid())
+        groups=[]
+        for row in rows:
+            if 'constraint=CONSTRAINT_MEMCG,' not in row:return 'system'
+            group,=[x[10:] for x in row.split(',') if x.startswith('oom_memcg=')]
+            groups.append(group)
+        if all(g==gpu for g in groups):return 'gpu'
+        return 'cpu' if all('/yun-elastic-worker-' in g for g in groups) else 'unknown'
+    except (AttributeError,ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):
+        return 'unknown'
+
+
 def balanced_tick(root,cfg,snap,free,base,active,avail,now,original,ordinary):
     state=root/'balance-state.json'
     boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -490,7 +512,10 @@ def balanced_tick(root,cfg,snap,free,base,active,avail,now,original,ordinary):
     prior=old.get('stall',stall)
     stable=fresh and band!='stop' and 0<=stall-prior<=dt*1000 and old.get('oom')==oom
     streak=old.get('stable',0)+1 if stable else 0
-    failed=old.get('failed',False) or (old.get('oom',oom)!=oom)
+    delta=oom-old.get('oom',oom)
+    scope=oom_scope(old.get('at',0),now,delta) if delta else old.get('oom_scope','none')
+    failed=old.get('failed',False) or bool(delta and scope!='gpu')
+    if failed or delta:streak=0
     test=dict(cfg,_reserve=active,_recover=band=='recover' and streak>=3 and now-old.get('last',0)>=30)
     room=burst_budget(root,test,active,avail,base) if stable and streak>=3 and (band=='clear' or test['_recover']) else base
     if band=='recover' and room>base:
@@ -505,17 +530,20 @@ def balanced_tick(root,cfg,snap,free,base,active,avail,now,original,ordinary):
     if not used<=allowed or len(used)!=sum(len(s['cpus']) for s in after) or sum(s['ram']+s['overhead_mib'] for s in after)>room:
         raise ValueError('unsafe candidate')
     since=old.get('since',now) if fresh else now
-    live=(old.get('live',False) or now-since>=1800) and not failed
-    stats=dict(mode='rollback' if failed else 'live' if live else 'shadow',band=band,
+    # Count only valid paired sample intervals. Gaps reset the PSI streak,
+    # not accumulated evidence. Never activate from pre-upgrade live history.
+    coverage=old.get('coverage',0)+(dt if fresh else 0)
+    live=(old.get('live',False) or (fresh and coverage>=1800)) and not failed
+    stats=dict(oom_scope=scope,mode='rollback' if failed else 'live' if live else 'shadow',band=band,
                stable=streak,external_pins=sorted(pins),external_cores=load,
                protected=candidate.get('protected',[]),candidate_mib=room,
-               old_slots=len(before),new_slots=len(after),shadow_seconds=int(now-since))
+               old_slots=len(before),new_slots=len(after),shadow_seconds=int(coverage))
     result=candidate if live else original
     result['balance']=stats
     # Record only bounded, non-sensitive decision evidence. A proposal is not a start.
     stats['old_threads']=sum(len(s['cpus']) for s in before)
     stats['new_threads']=sum(len(s['cpus']) for s in after)
-    current=dict(boot=boot,at=now,since=since,live=live,failed=failed,stable=streak,
+    current=dict(coverage=coverage,oom_scope=scope,boot=boot,at=now,since=since,live=live,failed=failed,stable=streak,
                  ticks=ticks,stall=stall,oom=oom,last=now if live and test.get('_one') and after else old.get('last',0))
     for k,v in [('seconds',dt if fresh else 0),('extra',max(0,len(after)-len(before))),('held',max(0,len(before)-len(after)))]:
         current[k]=old.get(k,0)+v
@@ -536,6 +564,10 @@ def balanced_tick(root,cfg,snap,free,base,active,avail,now,original,ordinary):
     if live:
         cfg.update(_recover=test['_recover'],_balanced=True)
         return result,room
+    if failed:
+        guarded=plan(cfg,snap,free,base,now)
+        guarded['balance']=stats
+        return guarded,base
     return result,ordinary
 
 
@@ -755,7 +787,7 @@ def tick(path,apply,shared_pool=False):
             folder=root/(('worker-micro-' if small else 'worker-')+str(time.time_ns()))
             folder.mkdir(mode=0o700)
             args=['--detect-resources=none','--cpus=[['+ids+']]','--resource=mem=sum('+str(slot['ram'])+')',
-                  '--resource='+tag(cfg['target'])+'=sum(1000000)','--idle-timeout=30s' if live else '--idle-timeout=120s']
+                  '--resource='+tag(cfg['target'])+'=sum(1000000)',('--idle-timeout=12s' if cfg['target']=='workstation' and result.get('blocked') else '--idle-timeout=30s') if live else '--idle-timeout=120s']
             if live and cfg.get('legacy_cpu'):
                 args.append('--resource='+tag(cfg['target']).replace('/cpu/','/')+'=sum(1000000)')
             cmd=worker.command(dict(cfg,worker_args=args,gpu=False,work_dir=str(folder)))

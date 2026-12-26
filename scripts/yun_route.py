@@ -61,3 +61,38 @@ def handoff(items, offers, now, claim, dispatch):
         except (OSError,RuntimeError,ValueError):
             receipt=None
         yield key,receipt or 'reconcile'
+
+
+def qualify_one(task, offer, now, ledger, limit_s):
+    """Admit a single, isolated CPU qualification, never a production result.
+
+    Caller owns a durable, exclusive intent for this qualification before
+    submitting. Keep the full wall reservation until scheduler reconciliation.
+    """
+    if (task.get('purpose') != 'qualification' or offer.get('backend') != 'slurm'
+            or offer.get('nodes') != 1 or ledger.get('production') is not False
+            or ledger.get('reserved') != 0 or type(ledger.get('reserved')) is not int
+            or type(limit_s) is not int or type(ledger.get('used')) is not int
+            or not 0 <= ledger['used'] < limit_s):
+        return 'hold'
+    if type(offer.get('budget_s')) is not int:
+        return 'hold'
+    bounded = dict(offer, budget_s=min(offer['budget_s'], limit_s - ledger['used']))
+    return choose(task, [bounded], now)
+
+
+def reconcile_one(ledger, job, state, seconds, nodes):
+    """Settle a single reserved node once. Conflicting evidence is not a retry."""
+    if (not isinstance(job, str) or not job.isdigit() or type(nodes) is not int or nodes != 1
+            or type(seconds) is not int or seconds < 0 or ledger.get('production') is not False
+            or state not in ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED', 'OUT_OF_MEMORY', 'NODE_FAIL')):
+        raise ValueError('invalid terminal evidence')
+    if job in ledger['cases']:
+        if ledger['cases'][job] != [state, seconds]:
+            raise ValueError('conflicting terminal evidence')
+        return ledger
+    if (ledger.get('reserved_job') != job or type(ledger['reserved']) is not int
+            or ledger['reserved'] <= 0 or type(ledger['used']) is not int or ledger['used'] < 0):
+        raise ValueError('missing reservation')
+    return dict(ledger, reserved=0, reserved_job=None, used=ledger['used'] + seconds,
+                cases={**ledger['cases'], job: [state, seconds]})
